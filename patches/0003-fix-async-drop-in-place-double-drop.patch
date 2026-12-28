@@ -1,0 +1,381 @@
+Subject: [PATCH 3/4] rustc_mir_transform: set coroutine discriminant to `RETURNED` after async drop
+
+`create_coroutine_drop_shim_async` converted `TerminatorKind::CoroutineDrop` to
+`Return` (returning `Poll::Ready(())`) and returned from `UNRESUMED`'s
+`drop_clean` ladder without setting the coroutine discriminant to `RETURNED`.
+Polling `async_drop_in_place` again (or dropping the coroutine at scope exit
+after a manual `async_drop_in_place`) re-entered the previous state and
+double-dropped plain `Drop` locals or captured upvars.
+
+Mark the coroutine state as `CoroutineArgs::RETURNED` on both completion paths
+before returning `Poll::Ready(())`.
+
+---
+diff --git a/compiler/rustc_mir_transform/src/coroutine/drop.rs b/compiler/rustc_mir_transform/src/coroutine/drop.rs
+index dad7558..38b8713 100644
+--- a/compiler/rustc_mir_transform/src/coroutine/drop.rs
++++ b/compiler/rustc_mir_transform/src/coroutine/drop.rs
+@@ -276,6 +276,29 @@ pub(super) fn create_coroutine_drop_shim_async<'tcx>(
+ 
+     let source_info = SourceInfo::outermost(body.span);
+ 
++    // Mark coroutine as RETURNED when an UNRESUMED drop finishes (`drop_clean` ladder).
++    let mut visited = DenseBitSet::new_empty(body.basic_blocks.len());
++    let mut worklist = vec![drop_clean];
++    while let Some(bb) = worklist.pop() {
++        if !visited.insert(bb) {
++            continue;
++        }
++        let block = &mut body.basic_blocks_mut()[bb];
++        if block.is_cleanup {
++            continue;
++        }
++        match block.terminator.kind {
++            TerminatorKind::Return => {
++                block.statements.push(
++                    transform.set_discr(VariantIdx::new(CoroutineArgs::RETURNED), source_info),
++                );
++            }
++            _ => {
++                worklist.extend(block.terminator.successors());
++            }
++        }
++    }
++
+     let mut cases = create_cases(&mut body, transform, Operation::AsyncDrop);
+ 
+     cases.insert(0, (CoroutineArgs::UNRESUMED, drop_clean));
+@@ -306,6 +329,9 @@ pub(super) fn create_coroutine_drop_shim_async<'tcx>(
+         if let TerminatorKind::CoroutineDrop = *kind {
+             *kind = TerminatorKind::Return;
+             block.statements.push(return_poll_ready_assign(tcx, source_info));
++            block
++                .statements
++                .push(transform.set_discr(VariantIdx::new(CoroutineArgs::RETURNED), source_info));
+         }
+     }
+ 
+diff --git a/tests/ui/async-await/async-drop/async-drop-in-place-no-double-drop.rs b/tests/ui/async-await/async-drop/async-drop-in-place-no-double-drop.rs
+new file mode 100644
+index 0000000..cb3f522
+--- /dev/null
++++ b/tests/ui/async-await/async-drop/async-drop-in-place-no-double-drop.rs
+@@ -0,0 +1,218 @@
++//@ run-pass
++//@ revisions: default validate
++//@ [validate] compile-flags: -Zvalidate-mir
++//@ needs-unwind
++//@ edition: 2021
++
++#![feature(async_drop)]
++#![allow(incomplete_features)]
++
++use std::future::{AsyncDrop, Future, async_drop_in_place};
++use std::panic::{AssertUnwindSafe, catch_unwind};
++use std::pin::{Pin, pin};
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::task::{Context, Poll, Waker};
++
++struct PendingOnce(bool);
++
++impl Future for PendingOnce {
++    type Output = ();
++    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
++        if !self.0 {
++            self.0 = true;
++            Poll::Pending
++        } else {
++            Poll::Ready(())
++        }
++    }
++}
++
++struct SyncGuard(&'static AtomicUsize);
++
++impl Drop for SyncGuard {
++    fn drop(&mut self) {
++        self.0.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++struct AsyncGuard {
++    async_drops: &'static AtomicUsize,
++    sync_drops: &'static AtomicUsize,
++}
++
++impl Drop for AsyncGuard {
++    fn drop(&mut self) {
++        self.sync_drops.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++impl AsyncDrop for AsyncGuard {
++    async fn drop(self: Pin<&mut Self>) {
++        PendingOnce(false).await;
++        self.async_drops.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++async fn suspended_coro(
++    sync_drops: &'static AtomicUsize,
++    async_drops: &'static AtomicUsize,
++    async_sync_fallback: &'static AtomicUsize,
++) {
++    let _sync = SyncGuard(sync_drops);
++    let _async = AsyncGuard { async_drops, sync_drops: async_sync_fallback };
++    PendingOnce(false).await;
++}
++
++async fn unresumed_coro(
++    upvar: SyncGuard,
++    async_drops: &'static AtomicUsize,
++    async_sync_fallback: &'static AtomicUsize,
++) {
++    let _upvar = upvar;
++    let _async = AsyncGuard { async_drops, sync_drops: async_sync_fallback };
++    PendingOnce(false).await;
++}
++
++async fn panicking_coro(
++    sync_drops: &'static AtomicUsize,
++    async_drops: &'static AtomicUsize,
++    async_sync_fallback: &'static AtomicUsize,
++) -> usize {
++    let _sync = SyncGuard(sync_drops);
++    let _async = AsyncGuard { async_drops, sync_drops: async_sync_fallback };
++    PendingOnce(false).await;
++    panic!("boom after suspend");
++}
++
++static SUSPENDED_SYNC_DROPS: AtomicUsize = AtomicUsize::new(0);
++static SUSPENDED_ASYNC_DROPS: AtomicUsize = AtomicUsize::new(0);
++static SUSPENDED_ASYNC_FALLBACK: AtomicUsize = AtomicUsize::new(0);
++
++static UNRESUMED_SYNC_DROPS: AtomicUsize = AtomicUsize::new(0);
++static UNRESUMED_ASYNC_DROPS: AtomicUsize = AtomicUsize::new(0);
++static UNRESUMED_ASYNC_FALLBACK: AtomicUsize = AtomicUsize::new(0);
++
++static COMPLETED_SYNC_DROPS: AtomicUsize = AtomicUsize::new(0);
++static COMPLETED_ASYNC_DROPS: AtomicUsize = AtomicUsize::new(0);
++static COMPLETED_ASYNC_FALLBACK: AtomicUsize = AtomicUsize::new(0);
++
++static POISONED_SYNC_DROPS: AtomicUsize = AtomicUsize::new(0);
++static POISONED_ASYNC_DROPS: AtomicUsize = AtomicUsize::new(0);
++static POISONED_ASYNC_FALLBACK: AtomicUsize = AtomicUsize::new(0);
++
++fn block_on<F: Future>(fut: F) -> F::Output {
++    let waker = Waker::noop();
++    let mut cx = Context::from_waker(&waker);
++    let mut fut = pin!(fut);
++    loop {
++        if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
++            return v;
++        }
++    }
++}
++
++fn main() {
++    let waker = Waker::noop();
++    let mut cx = Context::from_waker(&waker);
++
++    // 1. Suspended coroutine: manually async_drop_in_place, then let it leave async scope
++    //    (which triggers a second async_drop_in_place). The coroutine discriminant must be
++    //    set to RETURNED after the first async drop completes, so neither local is double-dropped.
++    block_on(async {
++        let mut fut = pin!(suspended_coro(
++            &SUSPENDED_SYNC_DROPS,
++            &SUSPENDED_ASYNC_DROPS,
++            &SUSPENDED_ASYNC_FALLBACK,
++        ));
++        let waker = Waker::noop();
++        let mut cx = Context::from_waker(&waker);
++        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
++
++        unsafe {
++            async_drop_in_place(fut.as_mut().get_unchecked_mut()).await;
++        }
++        // `fut` now drops again at scope exit via compiler-generated async_drop_in_place.
++    });
++    assert_eq!(
++        SUSPENDED_SYNC_DROPS.load(Ordering::Relaxed),
++        1,
++        "plain Drop local in suspended coroutine was double-dropped"
++    );
++    assert_eq!(
++        SUSPENDED_ASYNC_DROPS.load(Ordering::Relaxed),
++        1,
++        "AsyncDrop local in suspended coroutine was double-dropped"
++    );
++    assert_eq!(SUSPENDED_ASYNC_FALLBACK.load(Ordering::Relaxed), 0);
++
++    // 2. Unresumed coroutine with captured upvar: manual async_drop_in_place followed by
++    //    scope-exit async drop must drop the upvar only once.
++    block_on(async {
++        let mut fut = pin!(unresumed_coro(
++            SyncGuard(&UNRESUMED_SYNC_DROPS),
++            &UNRESUMED_ASYNC_DROPS,
++            &UNRESUMED_ASYNC_FALLBACK,
++        ));
++        unsafe {
++            async_drop_in_place(fut.as_mut().get_unchecked_mut()).await;
++        }
++        // `fut` drops again at scope exit.
++    });
++    assert_eq!(
++        UNRESUMED_SYNC_DROPS.load(Ordering::Relaxed),
++        1,
++        "captured upvar in unresumed coroutine was double-dropped"
++    );
++    assert_eq!(UNRESUMED_ASYNC_DROPS.load(Ordering::Relaxed), 0);
++    assert_eq!(UNRESUMED_ASYNC_FALLBACK.load(Ordering::Relaxed), 0);
++
++    // 3. Already-completed coroutine: calling async_drop_in_place afterwards must be a no-op
++    //    returning Poll::Ready(()) without dropping locals again.
++    block_on(async {
++        let mut fut = pin!(suspended_coro(
++            &COMPLETED_SYNC_DROPS,
++            &COMPLETED_ASYNC_DROPS,
++            &COMPLETED_ASYNC_FALLBACK,
++        ));
++        fut.as_mut().await;
++        assert_eq!(COMPLETED_SYNC_DROPS.load(Ordering::Relaxed), 1);
++        assert_eq!(COMPLETED_ASYNC_DROPS.load(Ordering::Relaxed), 1);
++
++        unsafe {
++            async_drop_in_place(fut.as_mut().get_unchecked_mut()).await;
++        }
++    });
++    assert_eq!(COMPLETED_SYNC_DROPS.load(Ordering::Relaxed), 1);
++    assert_eq!(COMPLETED_ASYNC_DROPS.load(Ordering::Relaxed), 1);
++    assert_eq!(COMPLETED_ASYNC_FALLBACK.load(Ordering::Relaxed), 0);
++
++    // 4. Poisoned coroutine (panicked during poll): polling its async_drop_in_place shim
++    //    panics under default `-Zasync-panic=yes` and never re-drops locals.
++    {
++        let mut fut = pin!(std::mem::ManuallyDrop::new(panicking_coro(
++            &POISONED_SYNC_DROPS,
++            &POISONED_ASYNC_DROPS,
++            &POISONED_ASYNC_FALLBACK,
++        )));
++        let inner = unsafe { fut.as_mut().map_unchecked_mut(|m| &mut **m) };
++        assert_eq!(inner.poll(&mut cx), Poll::Pending);
++
++        let res = catch_unwind(AssertUnwindSafe(|| {
++            let inner = unsafe { fut.as_mut().map_unchecked_mut(|m| &mut **m) };
++            let _ = inner.poll(&mut cx);
++        }));
++        assert!(res.is_err());
++        assert_eq!(POISONED_SYNC_DROPS.load(Ordering::Relaxed), 1);
++        assert_eq!(POISONED_ASYNC_FALLBACK.load(Ordering::Relaxed), 1);
++
++        let drop_res = catch_unwind(AssertUnwindSafe(|| {
++            let mut dtor = pin!(unsafe {
++                async_drop_in_place(&mut **fut.as_mut().get_unchecked_mut())
++            });
++            dtor.as_mut().poll(&mut cx)
++        }));
++        assert!(drop_res.is_err());
++        assert_eq!(POISONED_SYNC_DROPS.load(Ordering::Relaxed), 1);
++        assert_eq!(POISONED_ASYNC_FALLBACK.load(Ordering::Relaxed), 1);
++    }
++}
+diff --git a/tests/mir-opt/coroutine/async_drop.array-{closure#0}.coroutine_drop_async.0.mir b/tests/mir-opt/coroutine/async_drop.array-{closure#0}.coroutine_drop_async.0.mir
+index f61a09a..f131e08 100644
+--- a/tests/mir-opt/coroutine/async_drop.array-{closure#0}.coroutine_drop_async.0.mir
++++ b/tests/mir-opt/coroutine/async_drop.array-{closure#0}.coroutine_drop_async.0.mir
+@@ -47,6 +47,7 @@ fn array::{closure#0}(_1: Pin<&mut {async fn body of array()}>, _2: &mut Context
+ 
+     bb2: {
+         _0 = Poll::<()>::Ready(const ());
++        discriminant((*_25)) = 1;
+         return;
+     }
+ 
+@@ -115,6 +116,7 @@ fn array::{closure#0}(_1: Pin<&mut {async fn body of array()}>, _2: &mut Context
+ 
+     bb15: {
+         _0 = Poll::<()>::Ready(const ());
++        discriminant((*_25)) = 1;
+         return;
+     }
+ 
+diff --git a/tests/mir-opt/coroutine/async_drop.double-{closure#0}.coroutine_drop_async.0.mir b/tests/mir-opt/coroutine/async_drop.double-{closure#0}.coroutine_drop_async.0.mir
+index eefb66e..c3bb8ca 100644
+--- a/tests/mir-opt/coroutine/async_drop.double-{closure#0}.coroutine_drop_async.0.mir
++++ b/tests/mir-opt/coroutine/async_drop.double-{closure#0}.coroutine_drop_async.0.mir
+@@ -80,6 +80,7 @@ fn double::{closure#0}(_1: Pin<&mut {async fn body of double()}>, _2: &mut Conte
+ 
+     bb4: {
+         _0 = Poll::<()>::Ready(const ());
++        discriminant((*_42)) = 1;
+         return;
+     }
+ 
+@@ -208,6 +209,7 @@ fn double::{closure#0}(_1: Pin<&mut {async fn body of double()}>, _2: &mut Conte
+ 
+     bb28: {
+         _0 = Poll::<()>::Ready(const ());
++        discriminant((*_42)) = 1;
+         return;
+     }
+ 
+diff --git a/tests/mir-opt/coroutine/async_drop.simple-{closure#0}.coroutine_drop_async.0.mir b/tests/mir-opt/coroutine/async_drop.simple-{closure#0}.coroutine_drop_async.0.mir
+index 021c3c4..1a0a442 100644
+--- a/tests/mir-opt/coroutine/async_drop.simple-{closure#0}.coroutine_drop_async.0.mir
++++ b/tests/mir-opt/coroutine/async_drop.simple-{closure#0}.coroutine_drop_async.0.mir
+@@ -54,6 +54,7 @@ fn simple::{closure#0}(_1: Pin<&mut {async fn body of simple()}>, _2: &mut Conte
+ 
+     bb3: {
+         _0 = Poll::<()>::Ready(const ());
++        discriminant((*_24)) = 1;
+         return;
+     }
+ 
+@@ -127,6 +128,7 @@ fn simple::{closure#0}(_1: Pin<&mut {async fn body of simple()}>, _2: &mut Conte
+ 
+     bb17: {
+         _0 = Poll::<()>::Ready(const ());
++        discriminant((*_24)) = 1;
+         return;
+     }
+ 
+diff --git a/tests/mir-opt/coroutine/async_drop_live_dead.a-{closure#0}.coroutine_drop_async.0.panic-abort.mir b/tests/mir-opt/coroutine/async_drop_live_dead.a-{closure#0}.coroutine_drop_async.0.panic-abort.mir
+index e92ee3b..5dcc770 100644
+--- a/tests/mir-opt/coroutine/async_drop_live_dead.a-{closure#0}.coroutine_drop_async.0.panic-abort.mir
++++ b/tests/mir-opt/coroutine/async_drop_live_dead.a-{closure#0}.coroutine_drop_async.0.panic-abort.mir
+@@ -46,6 +46,7 @@ fn a::{closure#0}(_1: Pin<&mut {async fn body of a<T>()}>, _2: &mut Context<'_>)
+ 
+     bb2: {
+         _0 = Poll::<()>::Ready(const ());
++        discriminant((*_23)) = 1;
+         return;
+     }
+ 
+@@ -100,6 +101,7 @@ fn a::{closure#0}(_1: Pin<&mut {async fn body of a<T>()}>, _2: &mut Context<'_>)
+ 
+     bb12: {
+         _0 = Poll::<()>::Ready(const ());
++        discriminant((*_23)) = 1;
+         return;
+     }
+ 
+diff --git a/tests/mir-opt/coroutine/async_drop_live_dead.a-{closure#0}.coroutine_drop_async.0.panic-unwind.mir b/tests/mir-opt/coroutine/async_drop_live_dead.a-{closure#0}.coroutine_drop_async.0.panic-unwind.mir
+index 5fb2d8f..f528f43 100644
+--- a/tests/mir-opt/coroutine/async_drop_live_dead.a-{closure#0}.coroutine_drop_async.0.panic-unwind.mir
++++ b/tests/mir-opt/coroutine/async_drop_live_dead.a-{closure#0}.coroutine_drop_async.0.panic-unwind.mir
+@@ -46,6 +46,7 @@ fn a::{closure#0}(_1: Pin<&mut {async fn body of a<T>()}>, _2: &mut Context<'_>)
+ 
+     bb2: {
+         _0 = Poll::<()>::Ready(const ());
++        discriminant((*_23)) = 1;
+         return;
+     }
+ 
+@@ -114,6 +115,7 @@ fn a::{closure#0}(_1: Pin<&mut {async fn body of a<T>()}>, _2: &mut Context<'_>)
+ 
+     bb15: {
+         _0 = Poll::<()>::Ready(const ());
++        discriminant((*_23)) = 1;
+         return;
+     }
+ 

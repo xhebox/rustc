@@ -1,0 +1,30 @@
+profile = "dist"
+change-id = "ignore"
+
+[llvm]
+download-ci-llvm = true
+static-libstdcpp = true
+
+[build]
+docs = false
+compiler-docs = false
+extended = true
+tools = ["cargo", "clippy", "rustfmt", "llvm-tools", "rust-analyzer-proc-macro-srv"]
+vendor = true
+sanitizers = false
+profiler = false
+cargo-native-static = true
+optimized-compiler-builtins = false
+
+[dist]
+compression-formats = ["xz"]
+compression-profile = "fast"
+
+[rust]
+channel = "nightly"
+debuginfo-level = 0
+debuginfo-level-std = 0
+codegen-units-std = 1
+lld = true
+llvm-tools = true
+jemalloc = false

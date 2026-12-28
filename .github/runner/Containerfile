@@ -1,0 +1,96 @@
+FROM alpine:3.21 AS musl-sysroot
+
+RUN apk add --no-cache \
+    g++ \
+    linux-headers \
+    musl-dev \
+    zlib-dev \
+    zlib-static
+
+FROM ubuntu:26.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG RUNNER_VERSION=2.339.1
+ARG ANDROID_NDK_VERSION=r28c
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    ca-certificates \
+    clang \
+    cmake \
+    curl \
+    gh \
+    git \
+    libicu-dev \
+    libkrb5-3 \
+    libssl-dev \
+    lld \
+    llvm \
+    make \
+    ninja-build \
+    patch \
+    perl \
+    pkg-config \
+    python3 \
+    rustup \
+    sudo \
+    unzip \
+    xz-utils \
+    zip \
+    zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Isolated x86_64-linux-musl sysroot & runtime libs (libc.so, libgcc_s.so.1, PIC libstdc++.a) from Alpine.
+COPY --from=musl-sysroot /lib /opt/musl-sysroot/lib
+COPY --from=musl-sysroot /usr/lib /opt/musl-sysroot/usr/lib
+COPY --from=musl-sysroot /usr/include /opt/musl-sysroot/usr/include
+
+RUN ln -sf /opt/musl-sysroot/lib/ld-musl-x86_64.so.1 /lib/ld-musl-x86_64.so.1 \
+    && printf '%s\n' /opt/musl-sysroot/usr/lib /opt/musl-sysroot/lib > /etc/ld-musl-x86_64.path \
+    && printf '#!/bin/sh\nexec clang --target=x86_64-alpine-linux-musl --sysroot=/opt/musl-sysroot --gcc-toolchain=/opt/musl-sysroot/usr --rtlib=libgcc --unwindlib=libgcc -fuse-ld=lld -Qunused-arguments "$@"\n' \
+        > /usr/local/bin/x86_64-linux-musl-clang \
+    && printf '#!/bin/sh\nexec clang++ --target=x86_64-alpine-linux-musl --sysroot=/opt/musl-sysroot --gcc-toolchain=/opt/musl-sysroot/usr --rtlib=libgcc --unwindlib=libgcc -stdlib=libstdc++ -fuse-ld=lld -Qunused-arguments -Wno-unknown-warning-option "$@"\n' \
+        > /usr/local/bin/x86_64-linux-musl-clang++ \
+    && chmod +x /usr/local/bin/x86_64-linux-musl-clang /usr/local/bin/x86_64-linux-musl-clang++
+
+# Android NDK (r28+ for both rustc bootstrap and cargo-portable).
+RUN curl -fsSL -o /tmp/ndk.zip "https://dl.google.com/android/repository/android-ndk-${ANDROID_NDK_VERSION}-linux.zip" \
+    && unzip -q /tmp/ndk.zip -d /opt \
+    && mv "/opt/android-ndk-${ANDROID_NDK_VERSION}" /opt/android-ndk \
+    && rm -f /tmp/ndk.zip
+
+# Non-root runner user expected by kibotos-runner.
+RUN id -u user >/dev/null 2>&1 || useradd -m -s /bin/bash user \
+    && echo 'user ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/user \
+    && chmod 0440 /etc/sudoers.d/user
+
+# GitHub Actions runner.
+RUN mkdir -p /opt/actions-runner \
+    && curl -fsSL "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz" \
+        | tar -xz -C /opt/actions-runner \
+    && chown -R user:user /opt/actions-runner
+
+ENV ANDROID_NDK_HOME=/opt/android-ndk
+ENV PATH="/home/user/.cargo/bin:${PATH}"
+
+USER user
+WORKDIR /home/user
+
+# Minimal stable toolchain via apt rustup, cargo-binstall + cargo-portable, plus pre-warmed cross SDKs.
+RUN rustup set profile minimal \
+    && rustup default stable \
+    && rustup target add \
+        aarch64-unknown-linux-musl \
+        x86_64-unknown-linux-gnu \
+        aarch64-apple-darwin \
+        x86_64-pc-windows-msvc \
+    && curl -fsSL https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash \
+    && cargo binstall -y cargo-portable \
+    && cargo portable fetch-msvc-sdk --accept-license --arch x86_64 \
+    && cargo portable fetch-macos-sdk \
+    && cargo portable prepare --compiler-rt --cxx \
+        --target aarch64-unknown-linux-musl \
+    && cargo portable prepare \
+        --target x86_64-unknown-linux-gnu \
+        --target aarch64-apple-darwin \
+        --target x86_64-pc-windows-msvc

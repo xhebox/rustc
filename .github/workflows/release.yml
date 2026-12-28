@@ -1,0 +1,71 @@
+name: Release Toolchain
+
+on:
+  push:
+    tags:
+      - 'nightly-*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag override (defaults to tag or nightly-<date>-dev)'
+        required: false
+        type: string
+      targets:
+        description: 'Comma-separated target list override'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: kibotos
+    timeout-minutes: 180
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve build metadata
+        id: meta
+        run: |
+          source upstream.env
+          if [[ -n "${{ inputs.release_tag }}" ]]; then
+            TAG="${{ inputs.release_tag }}"
+          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="nightly-${NIGHTLY_DATE}-dev"
+          fi
+          DEFAULT_TARGETS="x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-unknown-linux-gnu,x86_64-unknown-none,aarch64-unknown-none,aarch64-apple-darwin,x86_64-pc-windows-msvc,aarch64-linux-android"
+          TARGETS="${{ inputs.targets }}"
+          TARGETS="${TARGETS:-$DEFAULT_TARGETS}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "targets=${TARGETS}" >> "$GITHUB_OUTPUT"
+
+      - name: Build & bundle toolchain
+        env:
+          HOST: x86_64-unknown-linux-musl
+          TARGETS: ${{ steps.meta.outputs.targets }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          ANDROID_NDK_HOME: /opt/android-ndk
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          ./scripts/build-dist.sh
+
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: toolchain-x86_64-unknown-linux-musl
+          path: dist/rustc-*
+          retention-days: 7
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/rustc-* \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes || \
+          gh release upload "${GITHUB_REF_NAME}" dist/rustc-* --clobber

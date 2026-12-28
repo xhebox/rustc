@@ -1,0 +1,264 @@
+Subject: [PATCH 2/4] rustc_mir_transform: refresh saved `CTX_ARG` in `Operation::AsyncDrop`
+
+When an async coroutine suspends at `.await`, the resume branch updates the
+saved `CTX_ARG` field from the yield's temporary result, whereas the `drop`
+branch jumps directly into the drop ladder. In `create_cases`,
+`Operation::AsyncDrop` only assigned the new `CTX_ARG` to `point.resume_arg`
+(the dead temporary) and left `transform.remap[CTX_ARG]` holding the stale
+`&mut Context` pointer from the previous `poll()`.
+
+Refresh `transform.remap[CTX_ARG]` with `Copy(CTX_ARG)` on `Operation::AsyncDrop`
+entry before moving `CTX_ARG` to `resume_arg`, so async drop polls always observe
+the current `Context`.
+
+---
+diff --git a/compiler/rustc_mir_transform/src/coroutine/mod.rs b/compiler/rustc_mir_transform/src/coroutine/mod.rs
+index 2741a08..bad2615 100644
+--- a/compiler/rustc_mir_transform/src/coroutine/mod.rs
++++ b/compiler/rustc_mir_transform/src/coroutine/mod.rs
+@@ -1043,8 +1043,30 @@ fn create_cases<'tcx>(
+                     }
+                 }
+ 
++                let resume_place = operation.resume_place(point);
++
++                // On `AsyncDrop`, a normal `.await` yield's `drop` branch jumps directly into the
++                // drop ladder without running the `resume` branch that assigns `CTX_ARG`. Refresh
++                // the saved `CTX_ARG` field so async drop uses the current poll's context instead
++                // of a stale pointer from a previous poll.
++                if operation == Operation::AsyncDrop
++                    && transform.coroutine_kind.is_async_desugaring()
++                    && let Some((ty, variant_index, idx)) = transform.remap[CTX_ARG]
++                {
++                    let remapped_ctx = transform.make_field(variant_index, idx, ty);
++                    if resume_place != Some(remapped_ctx) {
++                        statements.push(Statement::new(
++                            source_info,
++                            StatementKind::Assign(Box::new((
++                                remapped_ctx,
++                                Rvalue::Use(Operand::Copy(CTX_ARG.into()), WithRetag::Yes),
++                            ))),
++                        ));
++                    }
++                }
++
+                 // Move the resume argument to the destination place of the `Yield` terminator
+-                if let Some(resume_arg) = operation.resume_place(point)
++                if let Some(resume_arg) = resume_place
+                     && resume_arg != CTX_ARG.into()
+                 {
+                     statements.push(Statement::new(
+diff --git a/tests/ui/async-await/async-drop/async-drop-stale-context.rs b/tests/ui/async-await/async-drop/async-drop-stale-context.rs
+new file mode 100644
+index 0000000..60f9e5f
+--- /dev/null
++++ b/tests/ui/async-await/async-drop/async-drop-stale-context.rs
+@@ -0,0 +1,208 @@
++//@ run-pass
++//@ revisions: default validate
++//@ [validate] compile-flags: -Zvalidate-mir
++//@ edition: 2021
++
++#![feature(async_drop)]
++#![allow(incomplete_features)]
++
++use std::future::{AsyncDrop, Future, async_drop_in_place, poll_fn};
++use std::hint::black_box;
++use std::mem::ManuallyDrop;
++use std::pin::{Pin, pin};
++use std::sync::Arc;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::task::{Context, Poll, Wake, Waker};
++
++struct CountingWake(AtomicUsize);
++
++impl Wake for CountingWake {
++    fn wake(self: Arc<Self>) {
++        self.0.fetch_add(1, Ordering::Relaxed);
++    }
++
++    fn wake_by_ref(self: &Arc<Self>) {
++        self.0.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++struct PendingOnce(bool);
++
++impl Future for PendingOnce {
++    type Output = ();
++    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
++        if !self.0 {
++            self.0 = true;
++            Poll::Pending
++        } else {
++            Poll::Ready(())
++        }
++    }
++}
++
++struct WakeOnAsyncDrop {
++    dropped: &'static AtomicUsize,
++}
++
++impl Drop for WakeOnAsyncDrop {
++    fn drop(&mut self) {}
++}
++
++impl AsyncDrop for WakeOnAsyncDrop {
++    async fn drop(self: Pin<&mut Self>) {
++        let mut yielded = false;
++        poll_fn(|cx| {
++            cx.waker().wake_by_ref();
++            if !yielded {
++                yielded = true;
++                Poll::Pending
++            } else {
++                Poll::Ready(())
++            }
++        })
++        .await;
++        self.dropped.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++async fn leaf_coro(dropped: &'static AtomicUsize) {
++    let _guard = WakeOnAsyncDrop { dropped };
++    PendingOnce(false).await;
++}
++
++async fn two_guard_coro(dropped: &'static AtomicUsize) {
++    let _outer = WakeOnAsyncDrop { dropped };
++    let _inner = WakeOnAsyncDrop { dropped };
++    PendingOnce(false).await;
++}
++
++async fn nested_coro(dropped: &'static AtomicUsize) {
++    leaf_coro(dropped).await;
++}
++
++#[inline(never)]
++fn poll_once_on_own_stack<F: Future>(fut: Pin<&mut F>, waker: &Waker) -> Poll<F::Output> {
++    let mut cx = Context::from_waker(waker);
++    fut.poll(&mut cx)
++}
++
++#[inline(never)]
++fn clobber_stack() {
++    let mut scratch = [0x5Au8; 4096];
++    black_box(&mut scratch);
++}
++
++#[inline(never)]
++fn run_async_drop_with_waker<T>(target: Pin<&mut ManuallyDrop<T>>, waker: &Waker) {
++    let mut cx = Context::from_waker(waker);
++    let mut dtor = pin!(unsafe {
++        async_drop_in_place(&mut **target.get_unchecked_mut())
++    });
++    assert_eq!(dtor.as_mut().poll(&mut cx), Poll::Pending);
++    assert_eq!(dtor.as_mut().poll(&mut cx), Poll::Ready(()));
++}
++
++static DROPPED_SINGLE: AtomicUsize = AtomicUsize::new(0);
++static DROPPED_NESTED: AtomicUsize = AtomicUsize::new(0);
++static DROPPED_CLOBBERED: AtomicUsize = AtomicUsize::new(0);
++static DROPPED_MULTI_STEP: AtomicUsize = AtomicUsize::new(0);
++
++fn main() {
++    // Case 1: Single-level coroutine polled with cx1, then async-dropped with a live cx2.
++    // Without refreshing the saved Context slot, async_drop_in_place wakes waker1 instead of waker2.
++    let w1 = Arc::new(CountingWake(AtomicUsize::new(0)));
++    let w2 = Arc::new(CountingWake(AtomicUsize::new(0)));
++    let waker1 = Waker::from(w1.clone());
++    let waker2 = Waker::from(w2.clone());
++    let mut cx1 = Context::from_waker(&waker1);
++    let mut cx2 = Context::from_waker(&waker2);
++
++    {
++        let mut fut = pin!(ManuallyDrop::new(leaf_coro(&DROPPED_SINGLE)));
++        let inner = unsafe { fut.as_mut().map_unchecked_mut(|m| &mut **m) };
++        assert_eq!(inner.poll(&mut cx1), Poll::Pending);
++
++        let mut dtor = pin!(unsafe {
++            async_drop_in_place(&mut **fut.as_mut().get_unchecked_mut())
++        });
++        assert_eq!(dtor.as_mut().poll(&mut cx2), Poll::Pending);
++        assert_eq!(dtor.as_mut().poll(&mut cx2), Poll::Ready(()));
++    }
++    assert_eq!(DROPPED_SINGLE.load(Ordering::Relaxed), 1);
++    assert_eq!(w1.0.load(Ordering::Relaxed), 0, "async_drop used stale cx1 waker");
++    assert_eq!(w2.0.load(Ordering::Relaxed), 2, "async_drop did not use fresh cx2 waker");
++
++    // Case 2: Nested coroutine polled with cx1, then async-dropped with cx2.
++    let w1 = Arc::new(CountingWake(AtomicUsize::new(0)));
++    let w2 = Arc::new(CountingWake(AtomicUsize::new(0)));
++    let waker1 = Waker::from(w1.clone());
++    let waker2 = Waker::from(w2.clone());
++    let mut cx1 = Context::from_waker(&waker1);
++    let mut cx2 = Context::from_waker(&waker2);
++
++    {
++        let mut fut = pin!(ManuallyDrop::new(nested_coro(&DROPPED_NESTED)));
++        let inner = unsafe { fut.as_mut().map_unchecked_mut(|m| &mut **m) };
++        assert_eq!(inner.poll(&mut cx1), Poll::Pending);
++
++        let mut dtor = pin!(unsafe {
++            async_drop_in_place(&mut **fut.as_mut().get_unchecked_mut())
++        });
++        assert_eq!(dtor.as_mut().poll(&mut cx2), Poll::Pending);
++        assert_eq!(dtor.as_mut().poll(&mut cx2), Poll::Ready(()));
++    }
++    assert_eq!(DROPPED_NESTED.load(Ordering::Relaxed), 1);
++    assert_eq!(w1.0.load(Ordering::Relaxed), 0, "nested async_drop used stale cx1 waker");
++    assert_eq!(w2.0.load(Ordering::Relaxed), 2, "nested async_drop did not use fresh cx2 waker");
++
++    // Case 3: First poll's Context lived on a popped stack frame that is then clobbered.
++    let w1 = Arc::new(CountingWake(AtomicUsize::new(0)));
++    let w2 = Arc::new(CountingWake(AtomicUsize::new(0)));
++    let waker1 = Waker::from(w1.clone());
++    let waker2 = Waker::from(w2.clone());
++
++    {
++        let mut fut = pin!(ManuallyDrop::new(nested_coro(&DROPPED_CLOBBERED)));
++        let inner = unsafe { fut.as_mut().map_unchecked_mut(|m| &mut **m) };
++        assert_eq!(poll_once_on_own_stack(inner, &waker1), Poll::Pending);
++        clobber_stack();
++        run_async_drop_with_waker(fut.as_mut(), &waker2);
++    }
++    assert_eq!(DROPPED_CLOBBERED.load(Ordering::Relaxed), 1);
++    assert_eq!(w1.0.load(Ordering::Relaxed), 0, "clobbered-frame async_drop used stale waker");
++    assert_eq!(w2.0.load(Ordering::Relaxed), 2, "clobbered-frame async_drop missed fresh waker");
++
++    // Case 4: Switching waker across multiple Poll::Pending steps in a two-local drop ladder.
++    let w1 = Arc::new(CountingWake(AtomicUsize::new(0)));
++    let w2 = Arc::new(CountingWake(AtomicUsize::new(0)));
++    let w3 = Arc::new(CountingWake(AtomicUsize::new(0)));
++    let w4 = Arc::new(CountingWake(AtomicUsize::new(0)));
++    let waker1 = Waker::from(w1.clone());
++    let waker2 = Waker::from(w2.clone());
++    let waker3 = Waker::from(w3.clone());
++    let waker4 = Waker::from(w4.clone());
++
++    {
++        let mut fut = pin!(ManuallyDrop::new(two_guard_coro(&DROPPED_MULTI_STEP)));
++        let inner = unsafe { fut.as_mut().map_unchecked_mut(|m| &mut **m) };
++        assert_eq!(poll_once_on_own_stack(inner, &waker1), Poll::Pending);
++        clobber_stack();
++
++        let mut dtor = pin!(unsafe {
++            async_drop_in_place(&mut **fut.as_mut().get_unchecked_mut())
++        });
++        // Poll 1: _inner yields Pending -> wakes w2 once.
++        assert_eq!(poll_once_on_own_stack(dtor.as_mut(), &waker2), Poll::Pending);
++        clobber_stack();
++        // Poll 2: _inner finishes (wakes w3), then _outer starts and yields Pending (wakes w3).
++        assert_eq!(poll_once_on_own_stack(dtor.as_mut(), &waker3), Poll::Pending);
++        clobber_stack();
++        // Poll 3: _outer finishes (wakes w4) -> Ready.
++        assert_eq!(poll_once_on_own_stack(dtor.as_mut(), &waker4), Poll::Ready(()));
++    }
++    assert_eq!(DROPPED_MULTI_STEP.load(Ordering::Relaxed), 2);
++    assert_eq!(w1.0.load(Ordering::Relaxed), 0, "multi-step async_drop used stale w1");
++    assert_eq!(w2.0.load(Ordering::Relaxed), 1, "poll 1 should wake w2 once");
++    assert_eq!(w3.0.load(Ordering::Relaxed), 2, "poll 2 should wake w3 twice");
++    assert_eq!(w4.0.load(Ordering::Relaxed), 1, "poll 3 should wake w4 once");
++}
