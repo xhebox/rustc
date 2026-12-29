@@ -210,6 +210,16 @@ env -u CI python3 x.py dist --stage 2 \
   clippy \
   rustfmt \
   llvm-tools
+
+if [[ "${RUN_TESTS:-1}" != "0" ]]; then
+  echo "Running release verification tests (stage 2, host=$HOST) ..."
+  env -u CI python3 x.py test --stage 2 --target "$HOST" \
+    tests/ui/async-await \
+    tests/ui/coroutine \
+    tests/ui/drop \
+    compiler/rustc_abi \
+    --skip tests/ui/sanitizer
+fi
 popd >/dev/null
 
 STAGE_DIR="$WORK_DIR/bundle-${HOST}"

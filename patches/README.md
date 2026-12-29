@@ -9,12 +9,15 @@ Apply order is lexicographical (`0001-*.patch`, `0002-*.patch`, ...).
 2. `0002-fix-async-drop-stale-context.patch`: refresh saved `CTX_ARG` in `Operation::AsyncDrop` (fixes `&mut Context` stack-pointer UAF in `async_drop_in_place`).
 3. `0003-fix-async-drop-in-place-double-drop.patch`: set coroutine discriminant to `RETURNED` after async drop completes (fixes double-drop of plain `Drop` locals and captured upvars).
 4. `0004-fix-future-drop-poll-mir-ices.patch`: fix `FutureDropPoll` / `AsyncDropGlue` MIR ICEs in `elaborate_drop::drop_block`, `coroutine::drop` (`FixReturnPendingVisitor`, `POISONED` return type, `local_info`), `async_destructor_ctor`, and `inline::check_mir_is_available`.
+5. `0005-fix-coroutine-layout-interval-packing.patch`: replace single-variant eligibility in `rustc_abi::layout::coroutine` with deterministic first-fit interval packing guided by `storage_conflicts` (restores overlap for sequential and `match`-arm `.await`s under `#![feature(async_drop)]`, and packs non-conflicting multi-variant locals).
+6. `0006-transitive-async-drop-propagation.patch`: propagate `async_drop` transitively from non-`MacrosOnly` dependencies via `async_drop_enabled_in` in `rmeta` (skipping `staged_api` crates) and unlock `core::future::{AsyncDrop, async_drop_in_place}` automatically.
+7. `0007-add-async-drop-safety-lints.patch`: add four independent default-`Deny` safety lints (`explicit_sync_drop_of_async_drop`, `implicit_sync_drop_of_async_drop`, `async_drop_unsized_to_sync_dyn`, `async_drop_passed_to_sync_api`) active whenever `async_drop_enabled_in(LOCAL_CRATE)` is enabled.
+8. `0008-sync-coroutine-drop-fallback.patch`: generate a synchronous fallback `coroutine_drop` shim alongside `coroutine_drop_async` so synchronously dropping a suspended coroutine runs live locals' sync `Drop` instead of leaking, and prune pure-sync nested coroutines from `async_drop` elaboration.
 
-All 4 patches apply cleanly with `patch -p1 --fuzz=0` both sequentially and independently against the pinned upstream baseline (ready for 4 separate upstream PRs).
+All 8 patches apply cleanly with `patch -p1 --fuzz=0` in sequence against the pinned upstream baseline.
 
 ## Planned Next
 
-- Built-in `sync_drop_async_drop` lint: reject `#![feature(async_drop)]` coroutines / `AsyncDrop` values crossing synchronous `Drop` boundaries (`dyn Future`/`dyn Stream`, non-`async_drop` external crates, `mem::drop`, `Drop`-only wrappers).
-- Fix `async_drop` §1 / §1b: sync `Drop` fallback for suspended coroutines and `async move` upvar async drop.
+- Fix `async_drop` §1b: `async move` captured upvars running `AsyncDrop` without manual rebinding.
 
 Drop each patch from this directory as soon as the corresponding upstream PR lands in the pinned nightly baseline.

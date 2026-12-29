@@ -1,0 +1,1785 @@
+diff --git a/compiler/rustc_lint/src/lib.rs b/compiler/rustc_lint/src/lib.rs
+--- a/compiler/rustc_lint/src/lib.rs
++++ b/compiler/rustc_lint/src/lib.rs
+@@ -31,6 +31,7 @@
+ // tidy-alphabetical-end
+ 
+ mod async_closures;
++mod async_drop;
+ mod async_fn_in_trait;
+ mod autorefs;
+ pub mod builtin;
+@@ -87,6 +88,7 @@
+ mod utils;
+ 
+ use async_closures::AsyncClosureUsage;
++pub use async_drop::*;
+ use async_fn_in_trait::AsyncFnInTrait;
+ use autorefs::*;
+ use builtin::*;
+@@ -227,6 +229,7 @@
+             // tidy-alphabetical-start
+             AsmLabels: AsmLabels,
+             AsyncClosureUsage: AsyncClosureUsage,
++            AsyncDropLint: AsyncDropLint,
+             AsyncFnInTrait: AsyncFnInTrait,
+             CVoidReturns: CVoidReturns,
+             CheckTransmutes: CheckTransmutes,
+diff --git a/tests/ui/async-await/async-drop/async-drop-box-allocator.rs b/tests/ui/async-await/async-drop/async-drop-box-allocator.rs
+--- a/tests/ui/async-await/async-drop/async-drop-box-allocator.rs
++++ b/tests/ui/async-await/async-drop/async-drop-box-allocator.rs
+@@ -65,6 +65,7 @@
+     fn drop(&mut self) {}
+ }
+ 
++#[allow(implicit_sync_drop_of_async_drop)]
+ fn main() {
+     {
+         let b = Box::new_in(HasDrop, Foo::new(7));
+diff --git a/tests/ui/async-await/async-drop/async-drop-box.rs b/tests/ui/async-await/async-drop/async-drop-box.rs
+--- a/tests/ui/async-await/async-drop/async-drop-box.rs
++++ b/tests/ui/async-await/async-drop/async-drop-box.rs
+@@ -53,6 +53,7 @@
+     }
+ }
+ 
++#[allow(implicit_sync_drop_of_async_drop)]
+ fn main() {
+     {
+         let _ = Box::new(Foo::new(7));
+@@ -68,6 +69,7 @@
+     let _first = Box::new(Foo::new(ident_base));
+ }
+ 
++#[allow(async_drop_unsized_to_sync_dyn)]
+ async fn bar_dyn(ident_base: usize) {
+     // FIXME(async_drop): boxed dyn pointees should eventually use async drop
+     // glue in async contexts. For now this documents the sync-drop fallback.
+diff --git a/tests/ui/async-await/async-drop/async-drop-glue-array.rs b/tests/ui/async-await/async-drop/async-drop-glue-array.rs
+--- a/tests/ui/async-await/async-drop/async-drop-glue-array.rs
++++ b/tests/ui/async-await/async-drop/async-drop-glue-array.rs
+@@ -48,6 +48,7 @@
+     }
+ }
+ 
++#[allow(implicit_sync_drop_of_async_drop)]
+ fn main() {
+     {
+         let _ = Foo::new(7);
+diff --git a/tests/ui/async-await/async-drop/async-drop-glue-generic.rs b/tests/ui/async-await/async-drop/async-drop-glue-generic.rs
+--- a/tests/ui/async-await/async-drop/async-drop-glue-generic.rs
++++ b/tests/ui/async-await/async-drop/async-drop-glue-generic.rs
+@@ -47,6 +47,7 @@
+     }
+ }
+ 
++#[allow(implicit_sync_drop_of_async_drop)]
+ fn main() {
+     {
+         let _ = Foo::new(7);
+diff --git a/tests/ui/async-await/async-drop/async-drop-glue.rs b/tests/ui/async-await/async-drop/async-drop-glue.rs
+--- a/tests/ui/async-await/async-drop/async-drop-glue.rs
++++ b/tests/ui/async-await/async-drop/async-drop-glue.rs
+@@ -65,6 +65,7 @@
+     }
+ }
+ 
++#[allow(implicit_sync_drop_of_async_drop)]
+ fn main() {
+     {
+         let _ = Foo::new(7);
+diff --git a/tests/ui/async-await/async-drop/async-drop-initial.rs b/tests/ui/async-await/async-drop/async-drop-initial.rs
+--- a/tests/ui/async-await/async-drop/async-drop-initial.rs
++++ b/tests/ui/async-await/async-drop/async-drop-initial.rs
+@@ -46,6 +46,7 @@
+     })
+ }
+ 
++#[allow(implicit_sync_drop_of_async_drop)]
+ fn main() {
+     let waker = Waker::noop();
+     let mut cx = Context::from_waker(&waker);
+diff --git a/tests/ui/async-await/async-drop/async-drop-open.rs b/tests/ui/async-await/async-drop/async-drop-open.rs
+--- a/tests/ui/async-await/async-drop/async-drop-open.rs
++++ b/tests/ui/async-await/async-drop/async-drop-open.rs
+@@ -65,6 +65,7 @@
+     }
+ }
+ 
++#[allow(implicit_sync_drop_of_async_drop)]
+ fn main() {
+     {
+         let _ = Foo::new(7);
+diff --git a/tests/ui/async-await/async-drop/async-drop.rs b/tests/ui/async-await/async-drop/async-drop.rs
+--- a/tests/ui/async-await/async-drop/async-drop.rs
++++ b/tests/ui/async-await/async-drop/async-drop.rs
+@@ -48,6 +48,7 @@
+     }
+ }
+ 
++#[allow(implicit_sync_drop_of_async_drop)]
+ fn main() {
+     {
+         let _ = Foo::new(7);
+diff --git a/tests/ui/async-await/async-drop/coroutine-layout-overlap.rs b/tests/ui/async-await/async-drop/coroutine-layout-overlap.rs
+--- a/tests/ui/async-await/async-drop/coroutine-layout-overlap.rs
++++ b/tests/ui/async-await/async-drop/coroutine-layout-overlap.rs
+@@ -94,6 +94,7 @@
+     }
+ }
+ 
++#[allow(implicit_sync_drop_of_async_drop)]
+ fn main() {
+     let sz_leaf = std::mem::size_of_val(&leaf(0));
+     let sz_seq = std::mem::size_of_val(&seq_awaits());
+diff --git a/tests/ui/async-await/async-drop/async-drop-run-without-feature/async-drop-run-without-feature.rs b/tests/ui/async-await/async-drop/async-drop-run-without-feature/async-drop-run-without-feature.rs
+--- a/tests/ui/async-await/async-drop/async-drop-run-without-feature/async-drop-run-without-feature.rs
++++ b/tests/ui/async-await/async-drop/async-drop-run-without-feature/async-drop-run-without-feature.rs
+@@ -10,6 +10,7 @@
+ 
+ extern crate async_drop_crate_dep;
+ 
++#[allow(implicit_sync_drop_of_async_drop)]
+ fn main() {
+     let mut context = Context::from_waker(Waker::noop());
+     let future = pin!(async { async_drop_crate_dep::run().await });
+diff --git a/tests/ui/async-await/async-drop/future-drop-poll-inline-always.rs b/tests/ui/async-await/async-drop/future-drop-poll-inline-always.rs
+--- a/tests/ui/async-await/async-drop/future-drop-poll-inline-always.rs
++++ b/tests/ui/async-await/async-drop/future-drop-poll-inline-always.rs
+@@ -48,6 +48,7 @@
+ 
+ static DROPS: AtomicUsize = AtomicUsize::new(0);
+ 
++#[allow(implicit_sync_drop_of_async_drop)]
+ fn main() {
+     let waker = Waker::noop();
+     let mut cx = Context::from_waker(&waker);
+diff --git a/compiler/rustc_lint/src/async_drop.rs b/compiler/rustc_lint/src/async_drop.rs
+new file mode 100644
+--- /dev/null
++++ b/compiler/rustc_lint/src/async_drop.rs
+@@ -0,0 +1,904 @@
++use rustc_attr_ir::find_attr;
++use rustc_attr_ir::lang_items::LangItem;
++use rustc_data_structures::fx::FxHashSet;
++use rustc_errors::{Diag, DiagCtxtHandle, Diagnostic, Level, msg};
++use rustc_hir as hir;
++use rustc_hir::def::DefKind;
++use rustc_hir::def_id::{DefId, LOCAL_CRATE};
++use rustc_lint_defs::{declare_lint, declare_lint_pass};
++use rustc_macros::Diagnostic;
++use rustc_middle::mir;
++use rustc_middle::ty::adjustment::{Adjust, PointerCoercion};
++use rustc_middle::ty::{self, EarlyBinder, Ty, TyCtxt, TypeVisitableExt, Unnormalized};
++use rustc_span::{Span, sym};
++
++use crate::{LateContext, LateLintPass, LintContext};
++
++const MAX_ASYNC_DROP_SCAN_STEPS: usize = 4096;
++const MAX_UNSIZE_PEEL_DEPTH: usize = 64;
++
++declare_lint! {
++    /// The `explicit_sync_drop_of_async_drop` lint detects explicit calls to
++    /// synchronous destruction APIs (`mem::drop`, `ptr::drop_in_place`,
++    /// `ManuallyDrop::drop`, `MaybeUninit::assume_init_drop`) on values that
++    /// definitely require [`AsyncDrop`].
++    ///
++    /// [`AsyncDrop`]: https://doc.rust-lang.org/core/future/trait.AsyncDrop.html
++    pub EXPLICIT_SYNC_DROP_OF_ASYNC_DROP,
++    Deny,
++    "explicitly dropping a value that requires `AsyncDrop` synchronously",
++}
++
++declare_lint! {
++    /// The `implicit_sync_drop_of_async_drop` lint detects implicit synchronous
++    /// drops of values that definitely require [`AsyncDrop`] inside synchronous
++    /// bodies.
++    ///
++    /// [`AsyncDrop`]: https://doc.rust-lang.org/core/future/trait.AsyncDrop.html
++    pub IMPLICIT_SYNC_DROP_OF_ASYNC_DROP,
++    Deny,
++    "implicitly dropping a value that requires `AsyncDrop` in a synchronous context",
++}
++
++declare_lint! {
++    /// The `async_drop_unsized_to_sync_dyn` lint detects unsizing coercions or
++    /// casts of owning/raw pointers whose pointee definitely requires
++    /// [`AsyncDrop`] into a synchronous trait object (`dyn Trait`).
++    ///
++    /// [`AsyncDrop`]: https://doc.rust-lang.org/core/future/trait.AsyncDrop.html
++    pub ASYNC_DROP_UNSIZED_TO_SYNC_DYN,
++    Deny,
++    "unsizing an owning pointer to a value that requires `AsyncDrop` into a synchronous trait object",
++}
++
++declare_lint! {
++    /// The `async_drop_passed_to_sync_api` lint detects passing values (or
++    /// callables producing values) that definitely require [`AsyncDrop`] into
++    /// APIs defined in crates compiled without `async_drop` enabled when the
++    /// result does not preserve async destruction.
++    ///
++    /// [`AsyncDrop`]: https://doc.rust-lang.org/core/future/trait.AsyncDrop.html
++    pub ASYNC_DROP_PASSED_TO_SYNC_API,
++    Deny,
++    "passing a value that requires `AsyncDrop` to a synchronous API that does not preserve async destruction",
++}
++
++declare_lint_pass!(
++    AsyncDropLint => [
++        EXPLICIT_SYNC_DROP_OF_ASYNC_DROP,
++        IMPLICIT_SYNC_DROP_OF_ASYNC_DROP,
++        ASYNC_DROP_UNSIZED_TO_SYNC_DYN,
++        ASYNC_DROP_PASSED_TO_SYNC_API,
++    ]
++);
++
++impl<'tcx> LateLintPass<'tcx> for AsyncDropLint {
++    fn check_body(&mut self, cx: &LateContext<'tcx>, body: &hir::Body<'tcx>) {
++        let tcx = cx.tcx;
++        if !tcx.async_drop_enabled_in(LOCAL_CRATE) {
++            return;
++        }
++        if body.value.span.in_external_macro(cx.sess().source_map()) {
++            return;
++        }
++        let def_id = tcx.hir_body_owner_def_id(body.id());
++        if matches!(
++            tcx.hir_body_const_context(def_id),
++            Some(hir::ConstContext::Const { .. } | hir::ConstContext::Static(_))
++        ) {
++            return;
++        }
++        if !matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn | DefKind::Closure) {
++            return;
++        }
++        if tcx.is_coroutine(def_id.to_def_id()) || !tcx.is_mir_available(def_id) {
++            return;
++        }
++
++        let typing_env = cx.typing_env();
++        let mir = tcx.optimized_mir(def_id.to_def_id());
++        let fallback_root = tcx.local_def_id_to_hir_id(def_id);
++        let mut emitted = FxHashSet::default();
++
++        for bb_data in mir.basic_blocks.iter() {
++            if bb_data.is_cleanup {
++                continue;
++            }
++            let terminator = &bb_data.terminator;
++            let span = terminator.source_info.span;
++            if span.in_external_macro(cx.sess().source_map()) {
++                continue;
++            }
++            let scope_data = &mir.source_scopes[terminator.source_info.scope];
++            if scope_data.inlined.is_some() || scope_data.inlined_parent_scope.is_some() {
++                continue;
++            }
++
++            let dropped_ty = match &terminator.kind {
++                mir::TerminatorKind::Drop { place, .. } => {
++                    Some(place.ty(&mir.local_decls, tcx).ty)
++                }
++                mir::TerminatorKind::Call { func, args, .. } => {
++                    // `ElaborateDrops` lowers concrete `Drop` calls to `<T as Drop>::drop(&mut x)`.
++                    let is_drop_call = func.const_fn_def().is_some_and(|(callee_did, _)| {
++                        tcx.opt_associated_item(callee_did)
++                            .and_then(|item| item.trait_container(tcx))
++                            .is_some_and(|trait_did| tcx.is_lang_item(trait_did, LangItem::Drop))
++                    });
++                    if is_drop_call {
++                        args.first().map(|arg| {
++                            let arg_ty = normalize_ty(
++                                tcx,
++                                typing_env,
++                                arg.node.ty(&mir.local_decls, tcx),
++                            );
++                            match arg_ty.kind() {
++                                ty::Ref(_, inner, _) => inner,
++                                _ => arg_ty,
++                            }
++                        })
++                    } else {
++                        None
++                    }
++                }
++                _ => None,
++            };
++
++            if let Some(dropped_ty) = dropped_ty
++                && ty_definitely_needs_async_drop(tcx, typing_env, dropped_ty)
++            {
++                let erased_ty = tcx.erase_and_anonymize_regions(dropped_ty);
++                if !emitted.insert((span, erased_ty)) {
++                    continue;
++                }
++                let lint_root = terminator
++                    .source_info
++                    .scope
++                    .lint_root(&mir.source_scopes)
++                    .unwrap_or(fallback_root);
++                tcx.emit_node_span_lint(
++                    IMPLICIT_SYNC_DROP_OF_ASYNC_DROP,
++                    lint_root,
++                    span,
++                    ImplicitSyncDropOfAsyncDropDiag { ty: erased_ty },
++                );
++            }
++        }
++    }
++
++    fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &'tcx hir::Expr<'tcx>) {
++        if !cx.tcx.async_drop_enabled_in(LOCAL_CRATE) {
++            return;
++        }
++        if expr.span.in_external_macro(cx.sess().source_map()) {
++            return;
++        }
++
++        let typing_env = cx.typing_env();
++        let is_explicit_sync_drop = if let Some(dropped_ty) = explicit_sync_drop_ty(cx, expr) {
++            if ty_definitely_needs_async_drop(cx.tcx, typing_env, dropped_ty) {
++                cx.emit_span_lint(
++                    EXPLICIT_SYNC_DROP_OF_ASYNC_DROP,
++                    expr.span,
++                    ExplicitSyncDropOfAsyncDropDiag {
++                        ty: cx.tcx.erase_and_anonymize_regions(dropped_ty),
++                    },
++                );
++            }
++            true
++        } else {
++            false
++        };
++
++        if !is_explicit_sync_drop {
++            check_expr_passed_to_sync_api(cx, expr, typing_env);
++        }
++
++        check_expr_unsize(cx, expr, typing_env);
++    }
++}
++
++fn normalize_ty<'tcx>(
++    tcx: TyCtxt<'tcx>,
++    typing_env: ty::TypingEnv<'tcx>,
++    ty: Ty<'tcx>,
++) -> Ty<'tcx> {
++    tcx.try_normalize_erasing_regions(typing_env, Unnormalized::new_wip(ty))
++        .unwrap_or_else(|_| tcx.erase_and_anonymize_regions(ty))
++}
++
++/// Avoid ICEing in `type_of` for bodyless trait RPITIT/AFIT opaque types.
++fn is_bodyless_trait_opaque(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
++    matches!(
++        tcx.opaque_ty_origin(def_id),
++        hir::OpaqueTyOrigin::FnReturn {
++            parent,
++            in_trait_or_impl: Some(hir::RpitContext::Trait),
++        }
++        | hir::OpaqueTyOrigin::AsyncFn {
++            parent,
++            in_trait_or_impl: Some(hir::RpitContext::Trait),
++        } if !tcx.defaultness(parent).has_value()
++    )
++}
++
++/// Checks whether `ty` definitely requires `AsyncDrop` without the conservative
++/// `true` fallbacks of `needs_drop.rs` for generic parameters, unresolved aliases,
++/// or non-exhaustive coroutine checks.
++fn ty_definitely_needs_async_drop<'tcx>(
++    tcx: TyCtxt<'tcx>,
++    typing_env: ty::TypingEnv<'tcx>,
++    root: Ty<'tcx>,
++) -> bool {
++    let mut visited = FxHashSet::default();
++    let mut worklist = vec![root];
++    let mut steps = 0usize;
++
++    while let Some(raw_ty) = worklist.pop() {
++        if steps >= MAX_ASYNC_DROP_SCAN_STEPS {
++            break;
++        }
++        steps += 1;
++
++        let ty = normalize_ty(tcx, typing_env, raw_ty);
++        if ty.references_error() || !visited.insert(ty) {
++            continue;
++        }
++
++        match ty.kind() {
++            ty::Adt(adt_def, args) => {
++                if adt_def.is_manually_drop() || adt_def.is_union() || adt_def.is_phantom_data() {
++                    continue;
++                }
++                if adt_def.async_destructor(tcx).is_some() {
++                    return true;
++                }
++                if adt_def.is_box() {
++                    if let [boxed_ty, allocator_ty] = args.as_slice() {
++                        let boxed_ty = boxed_ty.expect_ty();
++                        let allocator_ty = allocator_ty.expect_ty();
++                        if !matches!(boxed_ty.kind(), ty::Dynamic(..) | ty::Error(_)) {
++                            worklist.push(boxed_ty);
++                        }
++                        worklist.push(allocator_ty);
++                    }
++                } else if find_attr!(tcx, adt_def.did(), RustcInsignificantDtor) {
++                    worklist.extend(args.types());
++                } else {
++                    for field in adt_def.all_fields() {
++                        worklist.push(field.ty(tcx, args).skip_norm_wip());
++                    }
++                }
++            }
++            ty::Tuple(elems) => {
++                worklist.extend(elems.iter());
++            }
++            ty::Array(elem, _) | ty::Slice(elem) => {
++                worklist.push(elem);
++            }
++            ty::Closure(_, args) => {
++                worklist.extend(args.as_closure().upvar_tys());
++            }
++            ty::CoroutineClosure(_, args) => {
++                worklist.extend(args.as_coroutine_closure().upvar_tys());
++            }
++            ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, args, .. }) => {
++                if is_bodyless_trait_opaque(tcx, def_id) {
++                    continue;
++                }
++                worklist.push(tcx.type_of(def_id).instantiate(tcx, args).skip_norm_wip());
++            }
++            ty::Coroutine(def_id, args) => {
++                push_coroutine_inner_tys(tcx, def_id, args, &mut worklist);
++            }
++            ty::Pat(base, _) => {
++                worklist.push(base);
++            }
++            _ => {}
++        }
++    }
++
++    false
++}
++
++fn push_coroutine_inner_tys<'tcx>(
++    tcx: TyCtxt<'tcx>,
++    def_id: DefId,
++    args: ty::GenericArgs<'tcx>,
++    worklist: &mut Vec<Ty<'tcx>>,
++) {
++    worklist.extend(args.as_coroutine().upvar_tys());
++    if let Some(witness) = tcx.mir_coroutine_witnesses(def_id) {
++        for field in &witness.field_tys {
++            worklist.push(EarlyBinder::bind(tcx, field.ty).instantiate(tcx, args).skip_norm_wip());
++        }
++    }
++    // Locals dropped via `async_drop_in_place` in coroutines with no explicit `.await` are not
++    // recorded in `mir_coroutine_witnesses`; fall back to instantiated MIR locals when the
++    // coroutine actually has an async drop shim.
++    if tcx.is_mir_available(def_id) {
++        let mir = tcx.optimized_mir(def_id);
++        if mir.coroutine_drop_async().is_some()
++            && let Some(layout) = mir.coroutine_layout_raw()
++        {
++            let parent_args = args.truncate_to(tcx, tcx.generics_of(def_id));
++            for field_ty in &layout.field_tys {
++                worklist.push(
++                    EarlyBinder::bind(tcx, field_ty.ty)
++                        .instantiate(tcx, parent_args)
++                        .skip_norm_wip(),
++                );
++            }
++        }
++    }
++}
++
++fn ty_carries_async_drop_arg<'tcx>(
++    tcx: TyCtxt<'tcx>,
++    typing_env: ty::TypingEnv<'tcx>,
++    root: Ty<'tcx>,
++) -> Option<Ty<'tcx>> {
++    let mut visited = FxHashSet::default();
++    let mut worklist = vec![root];
++    let mut steps = 0usize;
++
++    while let Some(raw_ty) = worklist.pop() {
++        if steps >= MAX_ASYNC_DROP_SCAN_STEPS {
++            break;
++        }
++        steps += 1;
++
++        let ty = normalize_ty(tcx, typing_env, raw_ty);
++        if ty.references_error() || !visited.insert(ty) {
++            continue;
++        }
++
++        if matches!(ty.kind(), ty::Ref(..) | ty::RawPtr(..)) {
++            continue;
++        }
++        if let ty::Adt(adt_def, _) = ty.kind()
++            && (adt_def.is_manually_drop() || adt_def.is_union() || adt_def.is_phantom_data())
++        {
++            continue;
++        }
++
++        if ty_definitely_needs_async_drop(tcx, typing_env, ty) {
++            return Some(ty);
++        }
++
++        match ty.kind() {
++            ty::Closure(_, args) => {
++                worklist.push(args.as_closure().sig().output().skip_binder());
++            }
++            ty::CoroutineClosure(def_id, args) => {
++                let coro_def_id = tcx.coroutine_for_closure(def_id);
++                let cc = args.as_coroutine_closure();
++                let sig = cc.coroutine_closure_sig().skip_binder();
++                let coro_ty = sig.to_coroutine(
++                    tcx,
++                    cc.parent_args(),
++                    Ty::from_coroutine_closure_kind(tcx, cc.kind()),
++                    coro_def_id,
++                    cc.tupled_upvars_ty(),
++                );
++                if ty_definitely_needs_async_drop(tcx, typing_env, coro_ty) {
++                    return Some(ty);
++                }
++            }
++            ty::FnDef(def_id, args) => {
++                worklist.push(
++                    tcx.fn_sig(def_id)
++                        .instantiate(tcx, args.skip_binder())
++                        .skip_norm_wip()
++                        .output()
++                        .skip_binder(),
++                );
++            }
++            ty::FnPtr(sig_tys, _) => {
++                worklist.push(sig_tys.output().skip_binder());
++            }
++            ty::Adt(adt_def, args) if adt_def.is_box() => {
++                if let [boxed_ty, allocator_ty] = args.as_slice() {
++                    let boxed_ty = boxed_ty.expect_ty();
++                    if !matches!(boxed_ty.kind(), ty::Dynamic(..) | ty::Error(_)) {
++                        worklist.push(boxed_ty);
++                    }
++                    worklist.push(allocator_ty.expect_ty());
++                }
++            }
++            ty::Adt(adt_def, args) if adt_def.is_struct() || adt_def.is_enum() => {
++                for field in adt_def.all_fields() {
++                    worklist.push(field.ty(tcx, args).skip_norm_wip());
++                }
++            }
++            ty::Tuple(elems) => {
++                worklist.extend(elems.iter());
++            }
++            ty::Array(elem, _) | ty::Slice(elem) => {
++                worklist.push(elem);
++            }
++            _ => {}
++        }
++    }
++
++    None
++}
++
++fn ty_wrapped_in_external_sync_dtor<'tcx>(
++    tcx: TyCtxt<'tcx>,
++    typing_env: ty::TypingEnv<'tcx>,
++    root: Ty<'tcx>,
++) -> Option<DefId> {
++    let mut visited = FxHashSet::default();
++    let mut worklist = vec![root];
++    let mut steps = 0usize;
++
++    while let Some(raw_ty) = worklist.pop() {
++        if steps >= MAX_ASYNC_DROP_SCAN_STEPS {
++            break;
++        }
++        steps += 1;
++
++        let ty = normalize_ty(tcx, typing_env, raw_ty);
++        if ty.references_error() || !visited.insert(ty) {
++            continue;
++        }
++
++        match ty.kind() {
++            ty::Ref(..) | ty::RawPtr(..) | ty::Dynamic(..) | ty::Param(_) => continue,
++            ty::Adt(adt_def, args) => {
++                if adt_def.is_manually_drop() || adt_def.is_union() || adt_def.is_phantom_data() {
++                    continue;
++                }
++                if !adt_def.is_box()
++                    && !tcx.async_drop_enabled_in(adt_def.did().krate)
++                    && adt_def.destructor(tcx).is_some()
++                    && adt_def.async_destructor(tcx).is_none()
++                {
++                    let contains_async_drop = args
++                        .types()
++                        .any(|sub| ty_definitely_needs_async_drop(tcx, typing_env, sub))
++                        || adt_def.all_fields().any(|f| {
++                            let f_ty = f.ty(tcx, args).skip_norm_wip();
++                            ty_definitely_needs_async_drop(tcx, typing_env, f_ty)
++                        });
++                    if contains_async_drop {
++                        return Some(adt_def.did());
++                    }
++                }
++                if adt_def.is_box() {
++                    if let [boxed_ty, allocator_ty] = args.as_slice() {
++                        let boxed_ty = boxed_ty.expect_ty();
++                        let allocator_ty = allocator_ty.expect_ty();
++                        if !matches!(boxed_ty.kind(), ty::Dynamic(..) | ty::Error(_)) {
++                            worklist.push(boxed_ty);
++                        }
++                        worklist.push(allocator_ty);
++                    }
++                } else {
++                    for field in adt_def.all_fields() {
++                        worklist.push(field.ty(tcx, args).skip_norm_wip());
++                    }
++                }
++            }
++            ty::Tuple(elems) => {
++                worklist.extend(elems.iter());
++            }
++            ty::Array(elem, _) | ty::Slice(elem) => {
++                worklist.push(elem);
++            }
++            ty::Closure(_, args) => {
++                worklist.extend(args.as_closure().upvar_tys());
++            }
++            ty::CoroutineClosure(_, args) => {
++                worklist.extend(args.as_coroutine_closure().upvar_tys());
++            }
++            ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, args, .. }) => {
++                if is_bodyless_trait_opaque(tcx, def_id) {
++                    continue;
++                }
++                worklist.push(tcx.type_of(def_id).instantiate(tcx, args).skip_norm_wip());
++            }
++            ty::Coroutine(def_id, args) => {
++                push_coroutine_inner_tys(tcx, def_id, args, &mut worklist);
++            }
++            ty::Pat(base, _) => {
++                worklist.push(base);
++            }
++            _ => {}
++        }
++    }
++
++    None
++}
++
++fn is_sync_api_exempt(tcx: TyCtxt<'_>, fn_did: DefId) -> bool {
++    if tcx.lang_items().async_drop_in_place_fn() == Some(fn_did)
++        || tcx.is_diagnostic_item(sym::mem_forget, fn_did)
++        || tcx.is_diagnostic_item(sym::ptr_write, fn_did)
++        || tcx.is_diagnostic_item(sym::ptr_write_unaligned, fn_did)
++        || tcx.is_diagnostic_item(sym::ptr_write_volatile, fn_did)
++    {
++        return true;
++    }
++
++    let fn_name = tcx.item_name(fn_did);
++    if fn_name == sym::new {
++        if let Some(impl_did) = tcx.inherent_impl_of_assoc(fn_did)
++            && let ty::Adt(adt, _) =
++                tcx.type_of(impl_did).instantiate_identity().skip_norm_wip().kind()
++            && (adt.is_manually_drop() || tcx.is_lang_item(adt.did(), LangItem::MaybeUninit))
++        {
++            return true;
++        }
++    } else if fn_name.as_str() == "write" {
++        if let Some(impl_did) = tcx.inherent_impl_of_assoc(fn_did)
++            && let ty::Adt(adt, _) =
++                tcx.type_of(impl_did).instantiate_identity().skip_norm_wip().kind()
++            && tcx.is_lang_item(adt.did(), LangItem::MaybeUninit)
++        {
++            return true;
++        }
++    }
++
++    false
++}
++
++fn peel_pin_and_mut_ref<'tcx>(
++    tcx: TyCtxt<'tcx>,
++    typing_env: ty::TypingEnv<'tcx>,
++    mut ty: Ty<'tcx>,
++) -> Option<Ty<'tcx>> {
++    let mut saw_mut_ref = false;
++    loop {
++        ty = normalize_ty(tcx, typing_env, ty);
++        match ty.kind() {
++            ty::Ref(_, inner, hir::Mutability::Mut) => {
++                saw_mut_ref = true;
++                ty = inner;
++            }
++            ty::Adt(adt, args) if tcx.is_lang_item(adt.did(), LangItem::Pin) => {
++                ty = args.type_at(0);
++            }
++            _ => return saw_mut_ref.then_some(ty),
++        }
++    }
++}
++
++fn check_expr_passed_to_sync_api<'tcx>(
++    cx: &LateContext<'tcx>,
++    expr: &'tcx hir::Expr<'tcx>,
++    typing_env: ty::TypingEnv<'tcx>,
++) {
++    let typeck = cx.typeck_results();
++    let (fn_did, receiver_opt, args) = match expr.kind {
++        hir::ExprKind::Call(callee, args) if let hir::ExprKind::Path(ref qpath) = callee.kind => {
++            let Some(fn_did) = cx.qpath_res(qpath, callee.hir_id).opt_def_id() else {
++                return;
++            };
++            (fn_did, None, args)
++        }
++        hir::ExprKind::MethodCall(_, receiver, args, _) => {
++            let Some(fn_did) = typeck.type_dependent_def_id(expr.hir_id) else {
++                return;
++            };
++            (fn_did, Some(receiver), args)
++        }
++        _ => return,
++    };
++
++    let tcx = cx.tcx;
++    if tcx.async_drop_enabled_in(fn_did.krate) || is_sync_api_exempt(tcx, fn_did) {
++        return;
++    }
++
++    let mut offending_arg = None;
++    if let Some(receiver) = receiver_opt {
++        offending_arg =
++            ty_carries_async_drop_arg(tcx, typing_env, typeck.expr_ty_adjusted(receiver));
++    }
++    if offending_arg.is_none() {
++        for arg in args {
++            if let Some(found) =
++                ty_carries_async_drop_arg(tcx, typing_env, typeck.expr_ty_adjusted(arg))
++            {
++                offending_arg = Some(found);
++                break;
++            }
++        }
++    }
++    let Some(arg_ty) = offending_arg else {
++        return;
++    };
++
++    let emit = |cx: &LateContext<'tcx>| {
++        cx.emit_span_lint(
++            ASYNC_DROP_PASSED_TO_SYNC_API,
++            expr.span,
++            AsyncDropPassedToSyncApiDiag {
++                tcx,
++                ty: tcx.erase_and_anonymize_regions(arg_ty),
++                fn_did,
++            },
++        );
++    };
++
++    if let Some(receiver) = receiver_opt
++        && let Some(container_ty) =
++            peel_pin_and_mut_ref(tcx, typing_env, typeck.expr_ty_adjusted(receiver))
++    {
++        if ty_wrapped_in_external_sync_dtor(tcx, typing_env, container_ty).is_some() {
++            emit(cx);
++            return;
++        } else if ty_carries_async_drop_arg(tcx, typing_env, container_ty).is_some() {
++            return;
++        }
++    }
++
++    let ret_ty = typeck.expr_ty(expr);
++    if ty_wrapped_in_external_sync_dtor(tcx, typing_env, ret_ty).is_some()
++        || ty_carries_async_drop_arg(tcx, typing_env, ret_ty).is_none()
++    {
++        emit(cx);
++    }
++}
++
++fn explicit_sync_drop_ty<'tcx>(
++    cx: &LateContext<'tcx>,
++    expr: &'tcx hir::Expr<'tcx>,
++) -> Option<Ty<'tcx>> {
++    let typeck = cx.typeck_results();
++    let (fn_did, arg) = match expr.kind {
++        hir::ExprKind::Call(callee, [arg]) if let hir::ExprKind::Path(ref qpath) = callee.kind => {
++            (cx.qpath_res(qpath, callee.hir_id).opt_def_id()?, arg)
++        }
++        hir::ExprKind::MethodCall(_, receiver, [], _) => {
++            (typeck.type_dependent_def_id(expr.hir_id)?, receiver)
++        }
++        _ => return None,
++    };
++
++    let tcx = cx.tcx;
++    let typing_env = cx.typing_env();
++
++    if tcx.is_diagnostic_item(sym::mem_drop, fn_did) {
++        return Some(typeck.expr_ty(arg));
++    }
++
++    if tcx.is_diagnostic_item(sym::ptr_drop_in_place, fn_did)
++        || tcx.is_diagnostic_item(sym::ptr_drop_in_place_self, fn_did)
++    {
++        let arg_ty = normalize_ty(tcx, typing_env, typeck.expr_ty_adjusted(arg));
++        return match arg_ty.kind() {
++            ty::RawPtr(inner_ty, _) => Some(inner_ty),
++            _ => None,
++        };
++    }
++
++    let fn_name = tcx.item_name(fn_did);
++    if fn_name == sym::drop {
++        let impl_did = tcx.inherent_impl_of_assoc(fn_did)?;
++        let ty::Adt(impl_adt, _) =
++            tcx.type_of(impl_did).instantiate_identity().skip_norm_wip().kind()
++        else {
++            return None;
++        };
++        if !impl_adt.is_manually_drop() {
++            return None;
++        }
++        let arg_ty = normalize_ty(tcx, typing_env, typeck.expr_ty_adjusted(arg));
++        return match arg_ty.kind() {
++            ty::Ref(_, inner, _) => match normalize_ty(tcx, typing_env, inner).kind() {
++                ty::Adt(adt, args) if adt.is_manually_drop() => Some(args.type_at(0)),
++                _ => None,
++            },
++            _ => None,
++        };
++    }
++
++    if fn_name.as_str() == "assume_init_drop" {
++        let impl_did = tcx.inherent_impl_of_assoc(fn_did)?;
++        let impl_self_ty = tcx.type_of(impl_did).instantiate_identity().skip_norm_wip();
++        let is_maybe_uninit_impl = match impl_self_ty.kind() {
++            ty::Adt(adt, _) => tcx.is_lang_item(adt.did(), LangItem::MaybeUninit),
++            ty::Slice(elem) => match elem.kind() {
++                ty::Adt(adt, _) => tcx.is_lang_item(adt.did(), LangItem::MaybeUninit),
++                _ => false,
++            },
++            _ => false,
++        };
++        if !is_maybe_uninit_impl {
++            return None;
++        }
++        let arg_ty = normalize_ty(tcx, typing_env, typeck.expr_ty_adjusted(arg));
++        return match arg_ty.kind() {
++            ty::Ref(_, inner, _) => {
++                let inner = normalize_ty(tcx, typing_env, inner);
++                let inner = match inner.kind() {
++                    ty::Slice(elem) => normalize_ty(tcx, typing_env, elem),
++                    _ => inner,
++                };
++                match inner.kind() {
++                    ty::Adt(adt, args) if tcx.is_lang_item(adt.did(), LangItem::MaybeUninit) => {
++                        Some(args.type_at(0))
++                    }
++                    _ => None,
++                }
++            }
++            _ => None,
++        };
++    }
++
++    None
++}
++
++fn check_expr_unsize<'tcx>(
++    cx: &LateContext<'tcx>,
++    expr: &'tcx hir::Expr<'tcx>,
++    typing_env: ty::TypingEnv<'tcx>,
++) {
++    let typeck = cx.typeck_results();
++    let mut prev_ty = typeck.expr_ty(expr);
++    for adj in typeck.expr_adjustments(expr) {
++        if matches!(adj.kind, Adjust::Pointer(PointerCoercion::Unsize)) {
++            check_unsize(cx, typing_env, expr.span, prev_ty, adj.target);
++        }
++        prev_ty = adj.target;
++    }
++
++    if let hir::ExprKind::Cast(inner, _) = expr.kind {
++        let inner_has_unsize = typeck
++            .expr_adjustments(inner)
++            .iter()
++            .any(|adj| matches!(adj.kind, Adjust::Pointer(PointerCoercion::Unsize)));
++        if !inner_has_unsize {
++            check_unsize(
++                cx,
++                typing_env,
++                expr.span,
++                typeck.expr_ty_adjusted(inner),
++                typeck.expr_ty(expr),
++            );
++        }
++    }
++}
++
++fn check_unsize<'tcx>(
++    cx: &LateContext<'tcx>,
++    typing_env: ty::TypingEnv<'tcx>,
++    span: Span,
++    src_ty: Ty<'tcx>,
++    dst_ty: Ty<'tcx>,
++) {
++    let Some(src_tail) = peel_unsize_to_dyn(cx.tcx, typing_env, src_ty, dst_ty) else {
++        return;
++    };
++    if ty_definitely_needs_async_drop(cx.tcx, typing_env, src_tail) {
++        cx.emit_span_lint(
++            ASYNC_DROP_UNSIZED_TO_SYNC_DYN,
++            span,
++            AsyncDropUnsizedToSyncDynDiag {
++                src_ty: cx.tcx.erase_and_anonymize_regions(src_tail),
++                dst_ty: cx.tcx.erase_and_anonymize_regions(dst_ty),
++            },
++        );
++    }
++}
++
++fn peel_unsize_to_dyn<'tcx>(
++    tcx: TyCtxt<'tcx>,
++    typing_env: ty::TypingEnv<'tcx>,
++    mut src: Ty<'tcx>,
++    mut dst: Ty<'tcx>,
++) -> Option<Ty<'tcx>> {
++    for _ in 0..MAX_UNSIZE_PEEL_DEPTH {
++        src = normalize_ty(tcx, typing_env, src);
++        dst = normalize_ty(tcx, typing_env, dst);
++        if src.references_error() || dst.references_error() {
++            return None;
++        }
++
++        match (src.kind(), dst.kind()) {
++            // Non-owning borrows (including `Pin<&dyn Trait>` and `Pin<&mut dyn Trait>`) do not
++            // erase an owned destructor.
++            (ty::Ref(..), ty::Ref(..)) => return None,
++            (ty::Dynamic(..), ty::Dynamic(..)) => return None,
++            (_, ty::Dynamic(..)) => return Some(src),
++            (ty::Pat(s_base, _), ty::Pat(d_base, _)) => {
++                src = s_base;
++                dst = d_base;
++            }
++            (ty::RawPtr(s_inner, _), ty::RawPtr(d_inner, _)) => {
++                src = s_inner;
++                dst = d_inner;
++            }
++            (ty::Adt(s_def, s_args), ty::Adt(d_def, d_args)) if s_def == d_def => {
++                if tcx.is_lang_item(s_def.did(), LangItem::Pin) || s_def.is_box() {
++                    src = s_args.type_at(0);
++                    dst = d_args.type_at(0);
++                    continue;
++                }
++                if !s_def.is_struct() {
++                    return None;
++                }
++                let mut diff = None;
++                for field in s_def.all_fields() {
++                    let s_field =
++                        normalize_ty(tcx, typing_env, field.ty(tcx, s_args).skip_norm_wip());
++                    let d_field =
++                        normalize_ty(tcx, typing_env, field.ty(tcx, d_args).skip_norm_wip());
++                    if s_field == d_field {
++                        continue;
++                    }
++                    if matches!(s_field.kind(), ty::Adt(adt, _) if adt.is_phantom_data())
++                        && matches!(d_field.kind(), ty::Adt(adt, _) if adt.is_phantom_data())
++                    {
++                        continue;
++                    }
++                    if diff.is_some() {
++                        return None;
++                    }
++                    diff = Some((s_field, d_field));
++                }
++                let (next_src, next_dst) = diff?;
++                src = next_src;
++                dst = next_dst;
++            }
++            (ty::Tuple(s_tys), ty::Tuple(d_tys)) if s_tys.len() == d_tys.len() => {
++                let (&s_last, s_init) = s_tys.split_last()?;
++                let (&d_last, d_init) = d_tys.split_last()?;
++                if s_init.iter().zip(d_init.iter()).any(|(&a, &b)| {
++                    normalize_ty(tcx, typing_env, a) != normalize_ty(tcx, typing_env, b)
++                }) {
++                    return None;
++                }
++                src = s_last;
++                dst = d_last;
++            }
++            _ => return None,
++        }
++    }
++
++    None
++}
++
++#[derive(Diagnostic)]
++#[diag("explicitly dropping value of type `{$ty}` synchronously bypasses its `AsyncDrop` implementation")]
++#[help("let the value leave scope naturally in an async context, or call `core::future::async_drop_in_place(...).await`")]
++struct ExplicitSyncDropOfAsyncDropDiag<'tcx> {
++    ty: Ty<'tcx>,
++}
++
++#[derive(Diagnostic)]
++#[diag("implicitly dropping value of type `{$ty}` synchronously in a synchronous context bypasses its `AsyncDrop` implementation")]
++#[help("drop this value inside an `async` context or call `core::future::async_drop_in_place(...).await`")]
++struct ImplicitSyncDropOfAsyncDropDiag<'tcx> {
++    ty: Ty<'tcx>,
++}
++
++#[derive(Diagnostic)]
++#[diag("unsizing owning pointer to `{$src_ty}` into `{$dst_ty}` erases its `AsyncDrop` glue")]
++#[help("keep the concrete type or erase behind an async-drop-aware pointer instead of a synchronous trait object")]
++struct AsyncDropUnsizedToSyncDynDiag<'tcx> {
++    src_ty: Ty<'tcx>,
++    dst_ty: Ty<'tcx>,
++}
++
++struct AsyncDropPassedToSyncApiDiag<'tcx> {
++    tcx: TyCtxt<'tcx>,
++    ty: Ty<'tcx>,
++    fn_did: DefId,
++}
++
++impl<'a> Diagnostic<'a> for AsyncDropPassedToSyncApiDiag<'_> {
++    fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: Level) -> Diag<'a> {
++        Diag::new(
++            dcx,
++            level,
++            msg!("passing value of type `{$ty}` requiring `AsyncDrop` to synchronous API `{$fn_path}` may bypass its `AsyncDrop` implementation"),
++        )
++        .with_arg("ty", self.ty)
++        .with_arg("fn_path", self.tcx.def_path_str(self.fn_did))
++        .with_help("use an `async_drop`-aware API or preserve the value in a container that supports async destruction")
++    }
++}
+diff --git a/tests/ui/async-await/async-drop/auxiliary/sync-api-dep.rs b/tests/ui/async-await/async-drop/auxiliary/sync-api-dep.rs
+new file mode 100644
+--- /dev/null
++++ b/tests/ui/async-await/async-drop/auxiliary/sync-api-dep.rs
+@@ -0,0 +1,30 @@
++//@ edition: 2021
++#![crate_type = "lib"]
++
++use core::future::Future;
++
++pub fn swallow<F: Future>(_f: F) {}
++
++pub fn erase_closure<F: FnOnce() -> Fut, Fut: Future>(_f: F) -> usize {
++    0
++}
++
++pub struct SyncContainer<T>(pub Option<T>);
++
++impl<T> Drop for SyncContainer<T> {
++    fn drop(&mut self) {}
++}
++
++pub fn wrap_sync<T>(v: T) -> SyncContainer<T> {
++    SyncContainer(Some(v))
++}
++
++pub struct TransparentWrap<T>(pub T);
++
++pub fn wrap_transparent<T>(v: T) -> TransparentWrap<T> {
++    TransparentWrap(v)
++}
++
++pub struct AsyncWrapper<F>(pub F);
++
++pub fn register<F: FnOnce() -> Fut, Fut: Future>(_w: AsyncWrapper<F>) {}
+diff --git a/tests/ui/async-await/async-drop/lint-async-drop-passed-to-sync-api-allowed.rs b/tests/ui/async-await/async-drop/lint-async-drop-passed-to-sync-api-allowed.rs
+new file mode 100644
+--- /dev/null
++++ b/tests/ui/async-await/async-drop/lint-async-drop-passed-to-sync-api-allowed.rs
+@@ -0,0 +1,28 @@
++//@ check-pass
++//@ aux-build:sync-api-dep.rs
++//@ edition: 2024
++#![feature(async_drop)]
++#![allow(incomplete_features, dead_code)]
++#![crate_type = "lib"]
++
++extern crate sync_api_dep;
++
++use core::future::AsyncDrop;
++use core::pin::Pin;
++
++pub struct AsyncLeaf;
++
++impl Drop for AsyncLeaf {
++    fn drop(&mut self) {}
++}
++
++impl AsyncDrop for AsyncLeaf {
++    async fn drop(self: Pin<&mut Self>) {}
++}
++
++// Regression test: suppressing `async_drop_passed_to_sync_api` in a crate with zero emitted
++// diagnostics must not call `tcx.def_path_str` eagerly and trip the `trimmed_def_paths` ICE.
++#[allow(async_drop_passed_to_sync_api)]
++pub async fn allowed_only() {
++    let _ = sync_api_dep::wrap_sync(AsyncLeaf);
++}
+diff --git a/tests/ui/async-await/async-drop/lint-async-drop-passed-to-sync-api.rs b/tests/ui/async-await/async-drop/lint-async-drop-passed-to-sync-api.rs
+new file mode 100644
+--- /dev/null
++++ b/tests/ui/async-await/async-drop/lint-async-drop-passed-to-sync-api.rs
+@@ -0,0 +1,125 @@
++//@ aux-build:sync-api-dep.rs
++//@ edition: 2024
++#![feature(async_drop)]
++#![allow(incomplete_features, dead_code)]
++#![crate_type = "lib"]
++
++extern crate sync_api_dep;
++
++use core::future::AsyncDrop;
++use core::mem::{ManuallyDrop, MaybeUninit};
++use core::pin::Pin;
++use std::collections::HashMap;
++use std::sync::Arc;
++use sync_api_dep::{
++    AsyncWrapper, TransparentWrap, erase_closure, register, swallow, wrap_sync, wrap_transparent,
++};
++
++pub struct AsyncLeaf;
++
++impl Drop for AsyncLeaf {
++    fn drop(&mut self) {}
++}
++
++impl AsyncDrop for AsyncLeaf {
++    async fn drop(self: Pin<&mut Self>) {}
++}
++
++async fn async_with_drop() {
++    let _x = AsyncLeaf;
++}
++
++async fn pure_sync_async() {}
++
++// Should fail: future capturing `AsyncDrop` passed to external sync API returning `()`.
++pub async fn test_swallow() {
++    swallow(async_with_drop()); //~ ERROR passing value of type
++}
++
++// Should fail: closure returning async-drop future erased to `usize`.
++pub async fn test_erase_closure() {
++    let _ = erase_closure(|| async_with_drop()); //~ ERROR passing value of type
++}
++
++// Should fail: async closure (`CoroutineClosure`) returning async-drop future.
++pub async fn test_async_closure() {
++    let _ = erase_closure(async || { //~ ERROR passing value of type
++        let _x = AsyncLeaf;
++    });
++}
++
++// Should fail: value wrapped in external container with sync `Drop` and no `AsyncDrop`.
++pub async fn test_wrap_sync() {
++    let _ = wrap_sync(AsyncLeaf); //~ ERROR passing value of type
++}
++
++// Should fail: wrapper struct carrying closure returning async-drop future.
++pub async fn test_register_wrapper() {
++    register(AsyncWrapper(|| async_with_drop())); //~ ERROR passing value of type
++}
++
++// Should fail: `Vec::push` stores `AsyncLeaf` inside `Vec` (sync `Drop` container).
++pub async fn test_vec_push(v: &mut Vec<AsyncLeaf>) {
++    v.push(AsyncLeaf); //~ ERROR passing value of type
++}
++
++// Should fail: `HashMap::insert` stores `AsyncLeaf` inside `HashMap` (nested `RawTable` sync `Drop`).
++pub async fn test_hashmap_insert(m: &mut HashMap<u64, AsyncLeaf>) {
++    let _ = m.insert(1, AsyncLeaf); //~ ERROR passing value of type
++}
++
++// Should fail: `Arc::new` wraps `AsyncLeaf` in `Arc` (sync `Drop` container).
++pub async fn test_arc_new() {
++    let _ = Arc::new(AsyncLeaf); //~ ERROR passing value of type
++}
++
++// Should pass: `Option::Some` preserves async drop.
++pub async fn test_option_some() -> Option<AsyncLeaf> {
++    Option::Some(AsyncLeaf)
++}
++
++// Should pass: `Option::insert` preserves async drop in `&mut Option<AsyncLeaf>`.
++pub async fn test_option_insert(opt: &mut Option<AsyncLeaf>) {
++    let _ = opt.insert(AsyncLeaf);
++}
++
++// Should pass: `Result::Ok` preserves async drop.
++pub async fn test_result_ok() -> Result<AsyncLeaf, ()> {
++    Result::<_, ()>::Ok(AsyncLeaf)
++}
++
++// Should pass: `Box::new` preserves async drop.
++pub async fn test_box_new() -> Box<AsyncLeaf> {
++    Box::new(AsyncLeaf)
++}
++
++// Should pass: `Box::pin` preserves async drop.
++pub async fn test_box_pin() -> Pin<Box<impl core::future::Future<Output = ()>>> {
++    Box::pin(async_with_drop())
++}
++
++// Should pass: `ManuallyDrop::new` is explicitly exempt.
++pub async fn test_manually_drop_new() -> ManuallyDrop<AsyncLeaf> {
++    ManuallyDrop::new(AsyncLeaf)
++}
++
++// Should pass: `MaybeUninit::new` is explicitly exempt.
++pub async fn test_maybe_uninit_new() -> MaybeUninit<AsyncLeaf> {
++    MaybeUninit::new(AsyncLeaf)
++}
++
++// Should pass: transparent wrapper with no `Drop` impl preserves async drop.
++pub async fn test_wrap_transparent() -> TransparentWrap<AsyncLeaf> {
++    wrap_transparent(AsyncLeaf)
++}
++
++// Should pass: future without any `AsyncDrop` value.
++pub async fn test_swallow_pure() {
++    swallow(pure_sync_async());
++}
++
++// Should pass: explicitly allowed.
++#[allow(async_drop_passed_to_sync_api)]
++pub async fn test_allowed() {
++    swallow(async_with_drop());
++}
+diff --git a/tests/ui/async-await/async-drop/lint-async-drop-passed-to-sync-api.stderr b/tests/ui/async-await/async-drop/lint-async-drop-passed-to-sync-api.stderr
+new file mode 100644
+--- /dev/null
++++ b/tests/ui/async-await/async-drop/lint-async-drop-passed-to-sync-api.stderr
+@@ -0,0 +1,70 @@
++error: passing value of type `impl Future<Output = ()>` requiring `AsyncDrop` to synchronous API `swallow` may bypass its `AsyncDrop` implementation
++  --> $DIR/lint-async-drop-passed-to-sync-api.rs:36:5
++   |
++LL |     swallow(async_with_drop());
++   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: use an `async_drop`-aware API or preserve the value in a container that supports async destruction
++   = note: `#[deny(async_drop_passed_to_sync_api)]` on by default
++
++error: passing value of type `impl Future<Output = ()>` requiring `AsyncDrop` to synchronous API `erase_closure` may bypass its `AsyncDrop` implementation
++  --> $DIR/lint-async-drop-passed-to-sync-api.rs:41:13
++   |
++LL |     let _ = erase_closure(|| async_with_drop());
++   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: use an `async_drop`-aware API or preserve the value in a container that supports async destruction
++
++error: passing value of type `{async closure@$DIR/lint-async-drop-passed-to-sync-api.rs:46:27: 46:35}` requiring `AsyncDrop` to synchronous API `erase_closure` may bypass its `AsyncDrop` implementation
++  --> $DIR/lint-async-drop-passed-to-sync-api.rs:46:13
++   |
++LL |       let _ = erase_closure(async || {
++   |  _____________^
++LL | |         let _x = AsyncLeaf;
++LL | |     });
++   | |______^
++   |
++   = help: use an `async_drop`-aware API or preserve the value in a container that supports async destruction
++
++error: passing value of type `AsyncLeaf` requiring `AsyncDrop` to synchronous API `wrap_sync` may bypass its `AsyncDrop` implementation
++  --> $DIR/lint-async-drop-passed-to-sync-api.rs:53:13
++   |
++LL |     let _ = wrap_sync(AsyncLeaf);
++   |             ^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: use an `async_drop`-aware API or preserve the value in a container that supports async destruction
++
++error: passing value of type `impl Future<Output = ()>` requiring `AsyncDrop` to synchronous API `register` may bypass its `AsyncDrop` implementation
++  --> $DIR/lint-async-drop-passed-to-sync-api.rs:58:5
++   |
++LL |     register(AsyncWrapper(|| async_with_drop()));
++   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: use an `async_drop`-aware API or preserve the value in a container that supports async destruction
++
++error: passing value of type `AsyncLeaf` requiring `AsyncDrop` to synchronous API `Vec::<T, A>::push` may bypass its `AsyncDrop` implementation
++  --> $DIR/lint-async-drop-passed-to-sync-api.rs:63:5
++   |
++LL |     v.push(AsyncLeaf);
++   |     ^^^^^^^^^^^^^^^^^
++   |
++   = help: use an `async_drop`-aware API or preserve the value in a container that supports async destruction
++
++error: passing value of type `AsyncLeaf` requiring `AsyncDrop` to synchronous API `HashMap::<K, V, S, A>::insert` may bypass its `AsyncDrop` implementation
++  --> $DIR/lint-async-drop-passed-to-sync-api.rs:68:13
++   |
++LL |     let _ = m.insert(1, AsyncLeaf);
++   |             ^^^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: use an `async_drop`-aware API or preserve the value in a container that supports async destruction
++
++error: passing value of type `AsyncLeaf` requiring `AsyncDrop` to synchronous API `Arc::<T>::new` may bypass its `AsyncDrop` implementation
++  --> $DIR/lint-async-drop-passed-to-sync-api.rs:73:13
++   |
++LL |     let _ = Arc::new(AsyncLeaf);
++   |             ^^^^^^^^^^^^^^^^^^^
++   |
++   = help: use an `async_drop`-aware API or preserve the value in a container that supports async destruction
++
++error: aborting due to 8 previous errors
++
+diff --git a/tests/ui/async-await/async-drop/lint-async-drop-unsized-dyn.rs b/tests/ui/async-await/async-drop/lint-async-drop-unsized-dyn.rs
+new file mode 100644
+--- /dev/null
++++ b/tests/ui/async-await/async-drop/lint-async-drop-unsized-dyn.rs
+@@ -0,0 +1,51 @@
++//@ edition: 2021
++#![feature(async_drop)]
++#![allow(incomplete_features, dead_code, async_drop_passed_to_sync_api, implicit_sync_drop_of_async_drop)]
++#![crate_type = "lib"]
++
++use std::any::Any;
++use std::future::{AsyncDrop, Future};
++use std::pin::{Pin, pin};
++use std::sync::Arc;
++
++struct AsyncLeaf;
++
++impl Drop for AsyncLeaf {
++    fn drop(&mut self) {}
++}
++
++impl AsyncDrop for AsyncLeaf {
++    async fn drop(self: Pin<&mut Self>) {}
++}
++
++async fn yield_point() {}
++
++async fn async_with_drop() {
++    let _leaf = AsyncLeaf;
++    yield_point().await;
++}
++
++async fn pure_sync_async_fn() {
++    let _s = String::from("ok");
++    yield_point().await;
++}
++
++fn bad_casts_and_coercions(async_leaf: AsyncLeaf, async_leaf2: AsyncLeaf) {
++    let _ = Box::pin(async_with_drop()) as Pin<Box<dyn Future<Output = ()>>>; //~ ERROR unsizing owning pointer
++    let _: Pin<Box<dyn Future<Output = ()>>> = Box::pin(async_with_drop()); //~ ERROR unsizing owning pointer
++    let _ = Box::new(async_leaf) as Box<dyn Any>; //~ ERROR unsizing owning pointer
++    let _ = Arc::new(async_leaf2) as Arc<dyn Any>; //~ ERROR unsizing owning pointer
++}
++
++fn good_borrows_and_sync(async_leaf: AsyncLeaf) {
++    let _r: &dyn Any = &async_leaf;
++    let _ = &async_leaf as &dyn Any;
++    let mut f = pin!(async_with_drop());
++    let _: Pin<&mut dyn Future<Output = ()>> = f.as_mut();
++    let _ = Box::pin(pure_sync_async_fn()) as Pin<Box<dyn Future<Output = ()>>>;
++}
++
++#[allow(async_drop_unsized_to_sync_dyn)]
++fn good_allowed(async_leaf: AsyncLeaf) {
++    let _ = Box::new(async_leaf) as Box<dyn Any>;
++}
+diff --git a/tests/ui/async-await/async-drop/lint-async-drop-unsized-dyn.stderr b/tests/ui/async-await/async-drop/lint-async-drop-unsized-dyn.stderr
+new file mode 100644
+--- /dev/null
++++ b/tests/ui/async-await/async-drop/lint-async-drop-unsized-dyn.stderr
+@@ -0,0 +1,35 @@
++error: unsizing owning pointer to `impl Future<Output = ()>` into `Pin<Box<dyn Future<Output = ()>>>` erases its `AsyncDrop` glue
++  --> $DIR/lint-async-drop-unsized-dyn.rs:34:13
++   |
++LL |     let _ = Box::pin(async_with_drop()) as Pin<Box<dyn Future<Output = ()>>>;
++   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: keep the concrete type or erase behind an async-drop-aware pointer instead of a synchronous trait object
++   = note: `#[deny(async_drop_unsized_to_sync_dyn)]` on by default
++
++error: unsizing owning pointer to `impl Future<Output = ()>` into `Pin<Box<dyn Future<Output = ()>>>` erases its `AsyncDrop` glue
++  --> $DIR/lint-async-drop-unsized-dyn.rs:35:48
++   |
++LL |     let _: Pin<Box<dyn Future<Output = ()>>> = Box::pin(async_with_drop());
++   |                                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: keep the concrete type or erase behind an async-drop-aware pointer instead of a synchronous trait object
++
++error: unsizing owning pointer to `AsyncLeaf` into `Box<dyn Any>` erases its `AsyncDrop` glue
++  --> $DIR/lint-async-drop-unsized-dyn.rs:36:13
++   |
++LL |     let _ = Box::new(async_leaf) as Box<dyn Any>;
++   |             ^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: keep the concrete type or erase behind an async-drop-aware pointer instead of a synchronous trait object
++
++error: unsizing owning pointer to `AsyncLeaf` into `Arc<dyn Any>` erases its `AsyncDrop` glue
++  --> $DIR/lint-async-drop-unsized-dyn.rs:37:13
++   |
++LL |     let _ = Arc::new(async_leaf2) as Arc<dyn Any>;
++   |             ^^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: keep the concrete type or erase behind an async-drop-aware pointer instead of a synchronous trait object
++
++error: aborting due to 4 previous errors
++
+diff --git a/tests/ui/async-await/async-drop/lint-explicit-sync-drop.rs b/tests/ui/async-await/async-drop/lint-explicit-sync-drop.rs
+new file mode 100644
+--- /dev/null
++++ b/tests/ui/async-await/async-drop/lint-explicit-sync-drop.rs
+@@ -0,0 +1,90 @@
++//@ edition: 2021
++#![feature(async_drop)]
++#![allow(incomplete_features, dead_code)]
++#![crate_type = "lib"]
++
++use std::future::AsyncDrop;
++use std::mem::{ManuallyDrop, MaybeUninit};
++use std::pin::Pin;
++use std::ptr;
++
++struct AsyncLeaf;
++
++impl Drop for AsyncLeaf {
++    fn drop(&mut self) {}
++}
++
++impl AsyncDrop for AsyncLeaf {
++    async fn drop(self: Pin<&mut Self>) {}
++}
++
++struct SyncLeaf;
++
++impl Drop for SyncLeaf {
++    fn drop(&mut self) {}
++}
++
++async fn yield_point() {}
++
++async fn async_with_drop() {
++    let _leaf = AsyncLeaf;
++    yield_point().await;
++}
++
++async fn pure_sync_async_fn() {
++    let _s = String::from("ok");
++    yield_point().await;
++}
++
++fn bad_sync(
++    x: AsyncLeaf,
++    v: Vec<AsyncLeaf>,
++    p: *mut AsyncLeaf,
++    p2: *mut AsyncLeaf,
++    mut m: ManuallyDrop<AsyncLeaf>,
++    mut u: MaybeUninit<AsyncLeaf>,
++) {
++    drop(x); //~ ERROR explicitly dropping value of type `AsyncLeaf` synchronously
++    drop(v); //~ ERROR explicitly dropping value of type `Vec<AsyncLeaf>` synchronously
++    drop(async_with_drop()); //~ ERROR explicitly dropping value of type
++    unsafe {
++        ptr::drop_in_place(p); //~ ERROR explicitly dropping value of type `AsyncLeaf` synchronously
++        p2.drop_in_place(); //~ ERROR explicitly dropping value of type `AsyncLeaf` synchronously
++        ManuallyDrop::drop(&mut m); //~ ERROR explicitly dropping value of type `AsyncLeaf` synchronously
++        u.assume_init_drop(); //~ ERROR explicitly dropping value of type `AsyncLeaf` synchronously
++    }
++}
++
++async fn bad_async(
++    x: AsyncLeaf,
++    v: Vec<AsyncLeaf>,
++    p: *mut AsyncLeaf,
++    p2: *mut AsyncLeaf,
++    mut m: ManuallyDrop<AsyncLeaf>,
++    mut u: MaybeUninit<AsyncLeaf>,
++) {
++    drop(x); //~ ERROR explicitly dropping value of type `AsyncLeaf` synchronously
++    drop(v); //~ ERROR explicitly dropping value of type `Vec<AsyncLeaf>` synchronously
++    drop(async_with_drop()); //~ ERROR explicitly dropping value of type
++    unsafe {
++        ptr::drop_in_place(p); //~ ERROR explicitly dropping value of type `AsyncLeaf` synchronously
++        p2.drop_in_place(); //~ ERROR explicitly dropping value of type `AsyncLeaf` synchronously
++        ManuallyDrop::drop(&mut m); //~ ERROR explicitly dropping value of type `AsyncLeaf` synchronously
++        MaybeUninit::assume_init_drop(&mut u); //~ ERROR explicitly dropping value of type `AsyncLeaf` synchronously
++    }
++}
++
++fn good_generic<T>(x: T) {
++    drop(x);
++}
++
++fn good_sync_only(s: String, leaf: SyncLeaf) {
++    drop(s);
++    drop(leaf);
++    drop(pure_sync_async_fn());
++}
++
++#[allow(explicit_sync_drop_of_async_drop)]
++fn good_allowed(x: AsyncLeaf) {
++    drop(x);
++}
+diff --git a/tests/ui/async-await/async-drop/lint-explicit-sync-drop.stderr b/tests/ui/async-await/async-drop/lint-explicit-sync-drop.stderr
+new file mode 100644
+--- /dev/null
++++ b/tests/ui/async-await/async-drop/lint-explicit-sync-drop.stderr
+@@ -0,0 +1,115 @@
++error: explicitly dropping value of type `AsyncLeaf` synchronously bypasses its `AsyncDrop` implementation
++  --> $DIR/lint-explicit-sync-drop.rs:47:5
++   |
++LL |     drop(x);
++   |     ^^^^^^^
++   |
++   = help: let the value leave scope naturally in an async context, or call `core::future::async_drop_in_place(...).await`
++   = note: `#[deny(explicit_sync_drop_of_async_drop)]` on by default
++
++error: explicitly dropping value of type `Vec<AsyncLeaf>` synchronously bypasses its `AsyncDrop` implementation
++  --> $DIR/lint-explicit-sync-drop.rs:48:5
++   |
++LL |     drop(v);
++   |     ^^^^^^^
++   |
++   = help: let the value leave scope naturally in an async context, or call `core::future::async_drop_in_place(...).await`
++
++error: explicitly dropping value of type `impl Future<Output = ()>` synchronously bypasses its `AsyncDrop` implementation
++  --> $DIR/lint-explicit-sync-drop.rs:49:5
++   |
++LL |     drop(async_with_drop());
++   |     ^^^^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: let the value leave scope naturally in an async context, or call `core::future::async_drop_in_place(...).await`
++
++error: explicitly dropping value of type `AsyncLeaf` synchronously bypasses its `AsyncDrop` implementation
++  --> $DIR/lint-explicit-sync-drop.rs:51:9
++   |
++LL |         ptr::drop_in_place(p);
++   |         ^^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: let the value leave scope naturally in an async context, or call `core::future::async_drop_in_place(...).await`
++
++error: explicitly dropping value of type `AsyncLeaf` synchronously bypasses its `AsyncDrop` implementation
++  --> $DIR/lint-explicit-sync-drop.rs:52:9
++   |
++LL |         p2.drop_in_place();
++   |         ^^^^^^^^^^^^^^^^^^
++   |
++   = help: let the value leave scope naturally in an async context, or call `core::future::async_drop_in_place(...).await`
++
++error: explicitly dropping value of type `AsyncLeaf` synchronously bypasses its `AsyncDrop` implementation
++  --> $DIR/lint-explicit-sync-drop.rs:53:9
++   |
++LL |         ManuallyDrop::drop(&mut m);
++   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: let the value leave scope naturally in an async context, or call `core::future::async_drop_in_place(...).await`
++
++error: explicitly dropping value of type `AsyncLeaf` synchronously bypasses its `AsyncDrop` implementation
++  --> $DIR/lint-explicit-sync-drop.rs:54:9
++   |
++LL |         u.assume_init_drop();
++   |         ^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: let the value leave scope naturally in an async context, or call `core::future::async_drop_in_place(...).await`
++
++error: explicitly dropping value of type `AsyncLeaf` synchronously bypasses its `AsyncDrop` implementation
++  --> $DIR/lint-explicit-sync-drop.rs:66:5
++   |
++LL |     drop(x);
++   |     ^^^^^^^
++   |
++   = help: let the value leave scope naturally in an async context, or call `core::future::async_drop_in_place(...).await`
++
++error: explicitly dropping value of type `Vec<AsyncLeaf>` synchronously bypasses its `AsyncDrop` implementation
++  --> $DIR/lint-explicit-sync-drop.rs:67:5
++   |
++LL |     drop(v);
++   |     ^^^^^^^
++   |
++   = help: let the value leave scope naturally in an async context, or call `core::future::async_drop_in_place(...).await`
++
++error: explicitly dropping value of type `impl Future<Output = ()>` synchronously bypasses its `AsyncDrop` implementation
++  --> $DIR/lint-explicit-sync-drop.rs:68:5
++   |
++LL |     drop(async_with_drop());
++   |     ^^^^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: let the value leave scope naturally in an async context, or call `core::future::async_drop_in_place(...).await`
++
++error: explicitly dropping value of type `AsyncLeaf` synchronously bypasses its `AsyncDrop` implementation
++  --> $DIR/lint-explicit-sync-drop.rs:70:9
++   |
++LL |         ptr::drop_in_place(p);
++   |         ^^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: let the value leave scope naturally in an async context, or call `core::future::async_drop_in_place(...).await`
++
++error: explicitly dropping value of type `AsyncLeaf` synchronously bypasses its `AsyncDrop` implementation
++  --> $DIR/lint-explicit-sync-drop.rs:71:9
++   |
++LL |         p2.drop_in_place();
++   |         ^^^^^^^^^^^^^^^^^^
++   |
++   = help: let the value leave scope naturally in an async context, or call `core::future::async_drop_in_place(...).await`
++
++error: explicitly dropping value of type `AsyncLeaf` synchronously bypasses its `AsyncDrop` implementation
++  --> $DIR/lint-explicit-sync-drop.rs:72:9
++   |
++LL |         ManuallyDrop::drop(&mut m);
++   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: let the value leave scope naturally in an async context, or call `core::future::async_drop_in_place(...).await`
++
++error: explicitly dropping value of type `AsyncLeaf` synchronously bypasses its `AsyncDrop` implementation
++  --> $DIR/lint-explicit-sync-drop.rs:73:9
++   |
++LL |         MaybeUninit::assume_init_drop(&mut u);
++   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: let the value leave scope naturally in an async context, or call `core::future::async_drop_in_place(...).await`
++
++error: aborting due to 14 previous errors
++
+diff --git a/tests/ui/async-await/async-drop/lint-implicit-sync-drop.rs b/tests/ui/async-await/async-drop/lint-implicit-sync-drop.rs
+new file mode 100644
+--- /dev/null
++++ b/tests/ui/async-await/async-drop/lint-implicit-sync-drop.rs
+@@ -0,0 +1,83 @@
++//@ edition: 2021
++#![feature(async_drop)]
++#![allow(incomplete_features, dead_code)]
++#![crate_type = "lib"]
++
++use core::future::AsyncDrop;
++use core::pin::Pin;
++
++pub struct AsyncLeaf;
++
++impl Drop for AsyncLeaf {
++    fn drop(&mut self) {}
++}
++
++impl AsyncDrop for AsyncLeaf {
++    async fn drop(self: Pin<&mut Self>) {}
++}
++
++pub struct Wrap(pub AsyncLeaf);
++
++// Should fail: local dropped at end of sync fn.
++pub fn local_drop() {
++    let _x = AsyncLeaf;
++} //~ ERROR implicitly dropping value of type `AsyncLeaf` synchronously in a synchronous context bypasses its `AsyncDrop` implementation
++
++// Should fail: early return drops local in sync fn.
++pub fn early_return(flag: bool) {
++    let _x = AsyncLeaf;
++    if flag {
++        return;
++    }
++} //~ ERROR implicitly dropping value of type `AsyncLeaf` synchronously in a synchronous context bypasses its `AsyncDrop` implementation
++
++// Should fail: overwriting `Option<AsyncLeaf>` drops old value in sync fn.
++pub fn overwrite_option(slot: &mut Option<AsyncLeaf>) {
++    *slot = None; //~ ERROR implicitly dropping value of type `Option<AsyncLeaf>` synchronously in a synchronous context bypasses its `AsyncDrop` implementation
++}
++
++// Should fail: `impl Drop` dropping an `AsyncLeaf` via assignment.
++pub struct SyncDropsInner {
++    inner: Option<AsyncLeaf>,
++}
++
++impl Drop for SyncDropsInner {
++    fn drop(&mut self) {
++        self.inner = None; //~ ERROR implicitly dropping value of type `Option<AsyncLeaf>` synchronously in a synchronous context bypasses its `AsyncDrop` implementation
++    }
++}
++
++// Should fail: sync closure dropping `AsyncLeaf`.
++pub fn sync_closure() {
++    let _c = || {
++        let _x = AsyncLeaf;
++    }; //~ ERROR implicitly dropping value of type `AsyncLeaf` synchronously in a synchronous context bypasses its `AsyncDrop` implementation
++}
++
++// Should pass: `impl Drop` body itself does not drop `self.a`.
++pub struct SyncThenAsync {
++    a: AsyncLeaf,
++}
++
++impl Drop for SyncThenAsync {
++    fn drop(&mut self) {}
++}
++
++// Should pass: sync constructor moving `AsyncLeaf` into return value.
++pub fn wrap(x: AsyncLeaf) -> Wrap {
++    Wrap(x)
++}
++
++// Should pass: `async fn` letting `AsyncLeaf` leave scope naturally.
++pub async fn in_async_fn() {
++    let _x = AsyncLeaf;
++}
++
++// Should pass: generic parameter might not need `AsyncDrop`.
++pub fn generic<T>(_x: T) {}
++
++// Should pass: explicitly allowed.
++#[allow(implicit_sync_drop_of_async_drop)]
++pub fn allowed() {
++    let _x = AsyncLeaf;
++}
+diff --git a/tests/ui/async-await/async-drop/lint-implicit-sync-drop.stderr b/tests/ui/async-await/async-drop/lint-implicit-sync-drop.stderr
+new file mode 100644
+--- /dev/null
++++ b/tests/ui/async-await/async-drop/lint-implicit-sync-drop.stderr
+@@ -0,0 +1,43 @@
++error: implicitly dropping value of type `AsyncLeaf` synchronously in a synchronous context bypasses its `AsyncDrop` implementation
++  --> $DIR/lint-implicit-sync-drop.rs:24:1
++   |
++LL | }
++   | ^
++   |
++   = help: drop this value inside an `async` context or call `core::future::async_drop_in_place(...).await`
++   = note: `#[deny(implicit_sync_drop_of_async_drop)]` on by default
++
++error: implicitly dropping value of type `AsyncLeaf` synchronously in a synchronous context bypasses its `AsyncDrop` implementation
++  --> $DIR/lint-implicit-sync-drop.rs:32:1
++   |
++LL | }
++   | ^
++   |
++   = help: drop this value inside an `async` context or call `core::future::async_drop_in_place(...).await`
++
++error: implicitly dropping value of type `Option<AsyncLeaf>` synchronously in a synchronous context bypasses its `AsyncDrop` implementation
++  --> $DIR/lint-implicit-sync-drop.rs:36:5
++   |
++LL |     *slot = None;
++   |     ^^^^^
++   |
++   = help: drop this value inside an `async` context or call `core::future::async_drop_in_place(...).await`
++
++error: implicitly dropping value of type `Option<AsyncLeaf>` synchronously in a synchronous context bypasses its `AsyncDrop` implementation
++  --> $DIR/lint-implicit-sync-drop.rs:46:9
++   |
++LL | ...   self.inner = None;
++   |       ^^^^^^^^^^
++   |
++   = help: drop this value inside an `async` context or call `core::future::async_drop_in_place(...).await`
++
++error: implicitly dropping value of type `AsyncLeaf` synchronously in a synchronous context bypasses its `AsyncDrop` implementation
++  --> $DIR/lint-implicit-sync-drop.rs:54:5
++   |
++LL |     };
++   |     ^
++   |
++   = help: drop this value inside an `async` context or call `core::future::async_drop_in_place(...).await`
++
++error: aborting due to 5 previous errors
++

@@ -1,0 +1,721 @@
+Subject: [PATCH 5/5] rustc_abi: pack coroutine saved locals via storage-conflict interval packing
+
+`coroutine_saved_local_eligibility` previously promoted every saved local
+appearing in more than one suspension variant into the shared non-overlapping
+prefix before consulting `storage_conflicts`. With `#![feature(async_drop)]`,
+every `.await` sub-future (`__awaitee`) appears in multiple suspension variants
+(normal resume, normal/unwind drop, cancel `AsyncDrop`), causing all sequential
+and mutually-exclusive `match`-arm `.await`s to lose overlap and sum in size
+instead of taking the maximum.
+
+Replace the single-variant eligibility heuristic with deterministic first-fit
+interval packing guided by `storage_conflicts` (plus defensive same-variant
+conflict closure):
+
+- Promote only non-ZST locals that conflict with every other non-ZST saved local
+  into the shared prefix alongside upvars and discriminant.
+- Place remaining saved locals after the prefix via first-fit interval packing
+  ordered by `(size desc, align desc, conflict_count desc, local_idx asc)`,
+  keeping a single fixed byte offset per local across all variants.
+- Place ZST locals through the same conflict-aware scan and sort ZSTs before
+  non-ZSTs at equal offsets in `in_memory_order` so LLVM `struct_llfields`
+  offsets remain monotonic.
+
+Update the three existing size-sensitive UI tests whose futures became strictly
+smaller, and add `tests/ui/async-await/async-drop/coroutine-layout-overlap.rs`.
+
+---
+diff --git a/compiler/rustc_abi/src/layout/coroutine.rs b/compiler/rustc_abi/src/layout/coroutine.rs
+--- a/compiler/rustc_abi/src/layout/coroutine.rs
++++ b/compiler/rustc_abi/src/layout/coroutine.rs
+@@ -1,30 +1,32 @@
+ //! Coroutine layout logic.
+ //!
+-//! When laying out coroutines, we divide our saved local fields into two
+-//! categories: overlap-eligible and overlap-ineligible.
++//! When laying out coroutines, saved locals fall into two categories:
+ //!
+-//! Those fields which are ineligible for overlap go in a "prefix" at the
+-//! beginning of the layout, and always have space reserved for them.
++//! - Locals that conflict with every other non-ZST saved local (e.g., locals
++//!   live across every suspension point, or all locals when no overlap is
++//!   possible). These are promoted into the shared prefix alongside the upvars
++//!   and discriminant so `layout_of_univariant` can pack them into prefix
++//!   padding.
++//! - All remaining saved locals, which may overlap with non-conflicting locals
++//!   even when a local appears in more than one variant (for example, an
++//!   `.await` sub-future whose `async_drop` introduces multiple suspension
++//!   points). These are placed after the prefix using deterministic first-fit
++//!   interval packing guided by `storage_conflicts`.
+ //!
+-//! Overlap-eligible fields are only assigned to one variant, so we lay
+-//! those fields out for each variant and put them right after the
+-//! prefix.
+-//!
+-//! Finally, in the layout details, we point to the fields from the
+-//! variants they are assigned to. It is possible for some fields to be
+-//! included in multiple variants. No field ever "moves around" in the
+-//! layout; its offset is always the same.
++//! Every saved local receives a single fixed byte offset across all variants it
++//! appears in. No field ever moves between states.
+ //!
+ //! Also included in the layout are the upvars and the discriminant.
+ //! These are included as fields on the "outer" layout; they are not part
+ //! of any variant.
+ 
+-use std::iter;
++use std::cmp::Reverse;
+ 
+ use rustc_index::bit_set::{BitMatrix, DenseBitSet};
+ use rustc_index::{Idx, IndexSlice, IndexVec};
+-use tracing::{debug, trace};
++use tracing::debug;
+ 
++use super::LayoutCalculatorError;
+ use crate::{
+     Align, BackendRepr, FieldsShape, HasDataLayout, Integer, LayoutData, Primitive, ReprOptions,
+     Scalar, Signedness, Size, StructKind, TagEncoding, VariantLayout, Variants, WrappingRange,
+@@ -50,109 +52,36 @@
+     CapturesOnly,
+ }
+ 
+-/// Overlap eligibility and variant assignment for each CoroutineSavedLocal.
+-#[derive(Clone, Debug, PartialEq)]
+-enum SavedLocalEligibility<VariantIdx, FieldIdx> {
+-    Unassigned,
+-    Assigned(VariantIdx),
+-    Ineligible(Option<FieldIdx>),
+-}
+-
+-/// Compute the eligibility and assignment of each local.
+-fn coroutine_saved_local_eligibility<VariantIdx: Idx, FieldIdx: Idx, LocalIdx: Idx>(
++/// Build a symmetric conflict matrix over saved locals, also ensuring that any
++/// two locals appearing together in the same variant are marked conflicting.
++fn build_effective_conflicts<VariantIdx: Idx, FieldIdx: Idx, LocalIdx: Idx>(
+     nb_locals: usize,
+     variant_fields: &IndexSlice<VariantIdx, IndexVec<FieldIdx, LocalIdx>>,
+     storage_conflicts: &BitMatrix<LocalIdx, LocalIdx>,
+-) -> (DenseBitSet<LocalIdx>, IndexVec<LocalIdx, SavedLocalEligibility<VariantIdx, FieldIdx>>) {
+-    use SavedLocalEligibility::*;
+-
+-    let mut assignments: IndexVec<LocalIdx, _> = IndexVec::from_elem_n(Unassigned, nb_locals);
+-
+-    // The saved locals not eligible for overlap. These will get
+-    // "promoted" to the prefix of our coroutine.
+-    let mut ineligible_locals = DenseBitSet::new_empty(nb_locals);
+-
+-    // Figure out which of our saved locals are fields in only
+-    // one variant. The rest are deemed ineligible for overlap.
+-    for (variant_index, fields) in variant_fields.iter_enumerated() {
+-        for local in fields {
+-            match assignments[*local] {
+-                Unassigned => {
+-                    assignments[*local] = Assigned(variant_index);
+-                }
+-                Assigned(idx) => {
+-                    // We've already seen this local at another suspension
+-                    // point, so it is no longer a candidate.
+-                    trace!(
+-                        "removing local {:?} in >1 variant ({:?}, {:?})",
+-                        local, variant_index, idx
+-                    );
+-                    ineligible_locals.insert(*local);
+-                    assignments[*local] = Ineligible(None);
+-                }
+-                Ineligible(_) => {}
+-            }
+-        }
+-    }
++) -> (DenseBitSet<LocalIdx>, BitMatrix<LocalIdx, LocalIdx>) {
++    let mut used_locals = DenseBitSet::new_empty(nb_locals);
++    let mut conflicts = BitMatrix::new(nb_locals, nb_locals);
+ 
+-    // Next, check every pair of eligible locals to see if they
+-    // conflict.
+     for local_a in storage_conflicts.rows() {
+-        let conflicts_a = storage_conflicts.count(local_a);
+-        if ineligible_locals.contains(local_a) {
+-            continue;
+-        }
+-
+         for local_b in storage_conflicts.iter(local_a) {
+-            // local_a and local_b are storage live at the same time, therefore they
+-            // cannot overlap in the coroutine layout. The only way to guarantee
+-            // this is if they are in the same variant, or one is ineligible
+-            // (which means it is stored in every variant).
+-            if ineligible_locals.contains(local_b) || assignments[local_a] == assignments[local_b] {
+-                continue;
+-            }
+-
+-            // If they conflict, we will choose one to make ineligible.
+-            // This is not always optimal; it's just a greedy heuristic that
+-            // seems to produce good results most of the time.
+-            let conflicts_b = storage_conflicts.count(local_b);
+-            let (remove, other) =
+-                if conflicts_a > conflicts_b { (local_a, local_b) } else { (local_b, local_a) };
+-            ineligible_locals.insert(remove);
+-            assignments[remove] = Ineligible(None);
+-            trace!("removing local {:?} due to conflict with {:?}", remove, other);
++            conflicts.insert(local_a, local_b);
++            conflicts.insert(local_b, local_a);
+         }
+     }
+ 
+-    // Count the number of variants in use. If only one of them, then it is
+-    // impossible to overlap any locals in our layout. In this case it's
+-    // always better to make the remaining locals ineligible, so we can
+-    // lay them out with the other locals in the prefix and eliminate
+-    // unnecessary padding bytes.
+-    {
+-        let mut used_variants = DenseBitSet::new_empty(variant_fields.len());
+-        for assignment in &assignments {
+-            if let Assigned(idx) = assignment {
+-                used_variants.insert(*idx);
+-            }
++    let mut variant_set = DenseBitSet::new_empty(nb_locals);
++    for fields in variant_fields {
++        variant_set.clear();
++        for &local in fields {
++            used_locals.insert(local);
++            variant_set.insert(local);
+         }
+-        if used_variants.count() < 2 {
+-            for assignment in assignments.iter_mut() {
+-                *assignment = Ineligible(None);
+-            }
+-            ineligible_locals.insert_all();
++        for &local in fields {
++            conflicts.union_row_with(&variant_set, local);
+         }
+     }
+ 
+-    // Write down the order of our locals that will be promoted to the prefix.
+-    {
+-        for (idx, local) in ineligible_locals.iter().enumerate() {
+-            assignments[local] = Ineligible(Some(FieldIdx::new(idx)));
+-        }
+-    }
+-    debug!("coroutine saved local assignments: {:?}", assignments);
+-
+-    (ineligible_locals, assignments)
++    (used_locals, conflicts)
+ }
+ 
+ /// Compute the full coroutine layout.
+@@ -170,14 +99,33 @@
+     FieldIdx: Idx,
+     LocalIdx: Idx,
+ {
+-    use SavedLocalEligibility::*;
++    let dl = calc.cx.data_layout();
++    let nb_locals = local_layouts.len();
++    let (used_locals, conflicts) =
++        build_effective_conflicts(nb_locals, variant_fields, storage_conflicts);
++
++    let mut non_zst_used = DenseBitSet::new_empty(nb_locals);
++    for local in used_locals.iter() {
++        let layout = local_layouts[local];
++        if layout.is_unsized() {
++            return Err(LayoutCalculatorError::UnexpectedUnsized(layout));
++        }
++        if !layout.is_zst() {
++            non_zst_used.insert(local);
++        }
++    }
+ 
+-    let (ineligible_locals, assignments) =
+-        coroutine_saved_local_eligibility(local_layouts.len(), variant_fields, storage_conflicts);
++    // Promote non-ZST locals that conflict with every other non-ZST saved local
++    // into the shared prefix so `layout_of_univariant` can pack them into
++    // upvar/tag padding without losing any overlap opportunities.
++    let mut promoted_locals = DenseBitSet::new_empty(nb_locals);
++    for local in non_zst_used.iter() {
++        if non_zst_used.iter().all(|other| other == local || conflicts.contains(local, other)) {
++            promoted_locals.insert(local);
++        }
++    }
+ 
+-    // Build a prefix layout, including "promoting" all ineligible
+-    // locals as part of the prefix. We compute the layout of all of
+-    // these fields at once to get optimal packing.
++    // Build a prefix layout containing upvars, discriminant tag, and promoted locals.
+     let tag_index = prefix_layouts.next_index();
+ 
+     // `variant_fields` already accounts for the reserved variants, so no need to add them.
+@@ -188,9 +136,8 @@
+         valid_range: WrappingRange { start: 0, end: max_discr },
+     };
+ 
+-    let promoted_layouts = ineligible_locals.iter().map(|local| local_layouts[local]);
+     prefix_layouts.push(tag_to_layout(tag));
+-    prefix_layouts.extend(promoted_layouts);
++    prefix_layouts.extend(promoted_locals.iter().map(|local| local_layouts[local]));
+     let prefix = calc.layout_of_univariant(
+         &prefix_layouts,
+         &ReprOptions::default(),
+@@ -198,116 +145,153 @@
+     )?;
+ 
+     let (prefix_size, prefix_align) = (prefix.size, prefix.align);
+-
+-    // Split the prefix layout into the "outer" fields (upvars and
+-    // discriminant) and the "promoted" fields. Promoted fields will
+-    // get included in each variant that requested them in
+-    // CoroutineLayout.
+     debug!("prefix = {:#?}", prefix);
+-    let (outer_fields, promoted_offsets, promoted_memory_index) = match prefix.fields {
++
++    // Split the prefix layout into the "outer" fields (upvars and discriminant)
++    // and the promoted saved locals.
++    let (outer_fields, promoted_offsets) = match prefix.fields {
+         FieldsShape::Arbitrary { mut offsets, in_memory_order } => {
+-            // "a" (`0..b_start`) and "b" (`b_start..`) correspond to
+-            // "outer" and "promoted" fields respectively.
+             let b_start = tag_index.plus(1);
+             let offsets_b = IndexVec::from_raw(offsets.raw.split_off(b_start.index()));
+             let offsets_a = offsets;
+ 
+-            // Disentangle the "a" and "b" components of `in_memory_order`
+-            // by preserving the order but keeping only one disjoint "half" each.
+-            // FIXME(eddyb) build a better abstraction for permutations, if possible.
+             let mut in_memory_order_a = IndexVec::<u32, FieldIdx>::new();
+-            let mut in_memory_order_b = IndexVec::<u32, FieldIdx>::new();
+             for i in in_memory_order {
+-                if let Some(j) = i.index().checked_sub(b_start.index()) {
+-                    in_memory_order_b.push(FieldIdx::new(j));
+-                } else {
++                if i.index() < b_start.index() {
+                     in_memory_order_a.push(i);
+                 }
+             }
+ 
+             let outer_fields =
+                 FieldsShape::Arbitrary { offsets: offsets_a, in_memory_order: in_memory_order_a };
+-            (outer_fields, offsets_b, in_memory_order_b.invert_bijective_mapping())
++            (outer_fields, offsets_b)
+         }
+         _ => unreachable!(),
+     };
+ 
+-    let mut size = prefix.size;
+-    let mut align = prefix.align;
++    let mut local_offsets: IndexVec<LocalIdx, Option<Size>> =
++        IndexVec::from_elem_n(None, nb_locals);
++    for (field_idx, local) in promoted_locals.iter().enumerate() {
++        local_offsets[local] = Some(promoted_offsets[FieldIdx::new(field_idx)]);
++    }
++
++    // Place the remaining saved locals after `prefix_size` using deterministic
++    // first-fit interval packing. Sorting by size descending ensures large
++    // futures claim overlapping slots first and all non-ZST locals are placed
++    // before any ZST local (so a ZST never lands strictly inside a conflicting
++    // non-ZST field's byte range).
++    let mut pack_order: Vec<LocalIdx> =
++        used_locals.iter().filter(|&local| !promoted_locals.contains(local)).collect();
++    pack_order.sort_by_key(|&local| {
++        let layout = local_layouts[local];
++        (
++            Reverse(layout.size.bytes()),
++            Reverse(layout.align.bytes()),
++            Reverse(conflicts.count(local)),
++            local.index(),
++        )
++    });
++
++    let mut occupied: Vec<(u64, u64)> = Vec::new();
++    for local in pack_order {
++        let field = local_layouts[local];
++        let field_size = field.size;
++        let field_align = field.align;
++
++        occupied.clear();
++        for other in conflicts.iter(local) {
++            if other == local || promoted_locals.contains(other) {
++                continue;
++            }
++            if let Some(other_offset) = local_offsets[other] {
++                let other_size = local_layouts[other].size;
++                if other_size != Size::ZERO {
++                    let start = other_offset.bytes();
++                    occupied.push((start, start + other_size.bytes()));
++                }
++            }
++        }
++        occupied.sort_unstable();
++
++        let mut pos = prefix_size.align_to(field_align);
++        for &(start, end) in &occupied {
++            if end <= pos.bytes() {
++                continue;
++            }
++            let pos_end = pos
++                .checked_add(field_size, dl)
++                .ok_or(LayoutCalculatorError::SizeOverflow)?;
++            if pos_end.bytes() <= start {
++                break;
++            }
++            pos = Size::from_bytes(end).align_to(field_align);
++        }
++        pos.checked_add(field_size, dl).ok_or(LayoutCalculatorError::SizeOverflow)?;
++
++        local_offsets[local] = Some(pos);
++    }
++
++    let mut size = prefix_size;
++    let mut align = prefix_align;
+     let variants = variant_fields
+         .iter_enumerated()
+-        .map(|(index, variant_fields)| {
+-            // Only include overlap-eligible fields when we compute our variant layout.
+-            let variant_only_tys = variant_fields
++        .map(|(index, fields)| {
++            let mut variant_align = prefix_align;
++            let mut variant_end = prefix_size;
++            let mut variant_uninhabited = false;
++
++            let offsets: IndexVec<FieldIdx, Size> = fields
+                 .iter()
+-                .filter(|local| match assignments[**local] {
+-                    Unassigned => unreachable!(),
+-                    Assigned(v) if v == index => true,
+-                    Assigned(_) => unreachable!("assignment does not match variant"),
+-                    Ineligible(_) => false,
++                .map(|&local| {
++                    let field = local_layouts[local];
++                    let offset = local_offsets[local].expect("used local must have an offset");
++                    variant_align = variant_align.max(field.align);
++                    variant_uninhabited |= field.is_uninhabited();
++                    let end = offset
++                        .checked_add(field.size, dl)
++                        .ok_or(LayoutCalculatorError::SizeOverflow)?;
++                    variant_end = variant_end.max(end);
++                    Ok(offset)
+                 })
+-                .map(|local| local_layouts[*local]);
++                .collect::<Result<_, _>>()?;
+ 
+-            let mut variant = calc.layout_of_univariant(
+-                &variant_only_tys.collect::<IndexVec<_, _>>(),
+-                &ReprOptions::default(),
+-                StructKind::Prefixed(prefix_size, prefix_align),
+-            )?;
+-
+-            let FieldsShape::Arbitrary { offsets, in_memory_order } = variant.fields else {
+-                unreachable!();
+-            };
+-
+-            // Now, stitch the promoted and variant-only fields back together in
+-            // the order they are mentioned by our CoroutineLayout.
+-            // Because we only use some subset (that can differ between variants)
+-            // of the promoted fields, we can't just pick those elements of the
+-            // `promoted_memory_index` (as we'd end up with gaps).
+-            // So instead, we build an "inverse memory_index", as if all of the
+-            // promoted fields were being used, but leave the elements not in the
+-            // subset as `invalid_field_idx`, which we can filter out later to
+-            // obtain a valid (bijective) mapping.
+-            let memory_index = in_memory_order.invert_bijective_mapping();
+-            let invalid_field_idx = promoted_memory_index.len() + memory_index.len();
+-            let mut combined_in_memory_order =
+-                IndexVec::from_elem_n(FieldIdx::new(invalid_field_idx), invalid_field_idx);
+-
+-            let mut offsets_and_memory_index = iter::zip(offsets, memory_index);
+-            let combined_offsets = variant_fields
+-                .iter_enumerated()
+-                .map(|(i, local)| {
+-                    let (offset, memory_index) = match assignments[*local] {
+-                        Unassigned => unreachable!(),
+-                        Assigned(_) => {
+-                            let (offset, memory_index) = offsets_and_memory_index.next().unwrap();
+-                            (offset, promoted_memory_index.len() as u32 + memory_index)
+-                        }
+-                        Ineligible(field_idx) => {
+-                            let field_idx = field_idx.unwrap();
+-                            (promoted_offsets[field_idx], promoted_memory_index[field_idx])
+-                        }
+-                    };
+-                    combined_in_memory_order[memory_index] = i;
+-                    offset
+-                })
+-                .collect();
++            let variant_size = variant_end.align_to(variant_align);
++            if variant_size.bytes() >= dl.obj_size_bound() {
++                return Err(LayoutCalculatorError::SizeOverflow);
++            }
+ 
+-            // Remove the unused slots to obtain the combined `in_memory_order`
+-            // (also see previous comment).
+-            combined_in_memory_order.raw.retain(|&i| i.index() != invalid_field_idx);
+-
+-            variant.fields = FieldsShape::Arbitrary {
+-                offsets: combined_offsets,
+-                in_memory_order: combined_in_memory_order,
+-            };
+-
+-            size = size.max(variant.size);
+-            align = align.max(variant.align);
+-            Ok(VariantLayout::from_layout(variant))
++            // Order ZSTs before non-ZSTs at the same offset so codegen's
++            // `struct_llfields` advances monotonically without failing
++            // `target_offset >= offset`.
++            let mut in_memory_order: IndexVec<u32, FieldIdx> = fields.indices().collect();
++            in_memory_order.raw.sort_by_key(|&i| {
++                let local = fields[i];
++                (offsets[i], !local_layouts[local].is_zst(), i.index())
++            });
++
++            size = size.max(variant_size);
++            align = align.max(variant_align);
++
++            Ok(VariantLayout::from_layout(LayoutData {
++                variants: Variants::Single { index },
++                fields: FieldsShape::Arbitrary { offsets, in_memory_order },
++                backend_repr: BackendRepr::Memory { sized: true },
++                largest_niche: None,
++                uninhabited: variant_uninhabited,
++                size: variant_size,
++                align: variant_align,
++                max_repr_align: None,
++                unadjusted_abi_align: variant_align,
++                trivial_abi: variant_size == Size::ZERO && variant_align == Align::ONE,
++                randomization_seed: Default::default(),
++            }))
+         })
+         .collect::<Result<IndexVec<VariantIdx, _>, _>>()?;
+ 
+     size = size.align_to(align);
++    if size.bytes() >= dl.obj_size_bound() {
++        return Err(LayoutCalculatorError::SizeOverflow);
++    }
+ 
+     let uninhabited = prefix.uninhabited || variants.iter().all(|v| v.is_uninhabited());
+     let abi = BackendRepr::Memory { sized: true };
+diff --git a/tests/ui/async-await/async-drop/async-drop-initial.rs b/tests/ui/async-await/async-drop/async-drop-initial.rs
+--- a/tests/ui/async-await/async-drop/async-drop-initial.rs
++++ b/tests/ui/async-await/async-drop/async-drop-initial.rs
+@@ -54,15 +54,15 @@
+     let fut = pin!(async {
+         test_async_drop(Int(0), 16).await;
+         test_async_drop(AsyncInt(0), 32).await;
+-        test_async_drop([AsyncInt(1), AsyncInt(2)], 112).await;
+-        test_async_drop((AsyncInt(3), AsyncInt(4)), 120).await;
++        test_async_drop([AsyncInt(1), AsyncInt(2)], 80).await;
++        test_async_drop((AsyncInt(3), AsyncInt(4)), 56).await;
+         test_async_drop(5, 16).await;
+         let j = 42;
+         test_async_drop(&i, 16).await;
+         test_async_drop(&j, 16).await;
+         test_async_drop(
+             AsyncStruct { b: AsyncInt(8), a: AsyncInt(7), i: 6 },
+-            136,
++            56,
+         ).await;
+         test_async_drop(ManuallyDrop::new(AsyncInt(9)), 16).await;
+ 
+@@ -81,13 +81,13 @@
+         )
+         .await;
+ 
+-        test_async_drop(AsyncEnum::A(AsyncInt(12)), 104).await;
+-        test_async_drop(AsyncEnum::B(SyncInt(13)), 104).await;
++        test_async_drop(AsyncEnum::A(AsyncInt(12)), 56).await;
++        test_async_drop(AsyncEnum::B(SyncInt(13)), 56).await;
+ 
+         test_async_drop(SyncInt(14), 16).await;
+         test_async_drop(
+             SyncThenAsync { i: 15, a: AsyncInt(16), b: SyncInt(17), c: AsyncInt(18) },
+-            120,
++            56,
+         )
+         .await;
+ 
+diff --git a/tests/ui/async-await/async-fn-size-moved-locals.rs b/tests/ui/async-await/async-fn-size-moved-locals.rs
+--- a/tests/ui/async-await/async-fn-size-moved-locals.rs
++++ b/tests/ui/async-await/async-fn-size-moved-locals.rs
+@@ -114,5 +114,5 @@
+     assert_eq!(1026, std::mem::size_of_val(&single_with_noop()));
+     assert_eq!(3076, std::mem::size_of_val(&joined()));
+     assert_eq!(3076, std::mem::size_of_val(&joined_with_noop()));
+-    assert_eq!(6157, std::mem::size_of_val(&mixed_sizes()));
++    assert_eq!(5130, std::mem::size_of_val(&mixed_sizes()));
+ }
+diff --git a/tests/ui/async-await/future-sizes/async-awaiting-fut.stdout b/tests/ui/async-await/future-sizes/async-awaiting-fut.stdout
+--- a/tests/ui/async-await/future-sizes/async-awaiting-fut.stdout
++++ b/tests/ui/async-await/future-sizes/async-awaiting-fut.stdout
+@@ -1,34 +1,33 @@
+-print-type-size type: `{async fn body of test()}`: 3078 bytes, alignment: 1 bytes
++print-type-size type: `{async fn body of test()}`: 2054 bytes, alignment: 1 bytes
+ print-type-size     discriminant: 1 bytes
+ print-type-size     variant `Unresumed`: 0 bytes
+-print-type-size     variant `Suspend0`: 3077 bytes
+-print-type-size         local `.__awaitee`: 3077 bytes, type: {async fn body of calls_fut<{async fn body of big_fut()}>()}
++print-type-size     variant `Suspend0`: 2053 bytes
++print-type-size         local `.__awaitee`: 2053 bytes, type: {async fn body of calls_fut<{async fn body of big_fut()}>()}
+ print-type-size     variant `Returned`: 0 bytes
+ print-type-size     variant `Panicked`: 0 bytes
+-print-type-size type: `std::mem::ManuallyDrop<{async fn body of calls_fut<{async fn body of big_fut()}>()}>`: 3077 bytes, alignment: 1 bytes
+-print-type-size     field `.value`: 3077 bytes
+-print-type-size type: `std::mem::MaybeUninit<{async fn body of calls_fut<{async fn body of big_fut()}>()}>`: 3077 bytes, alignment: 1 bytes
+-print-type-size     variant `MaybeUninit`: 3077 bytes
++print-type-size type: `std::mem::ManuallyDrop<{async fn body of calls_fut<{async fn body of big_fut()}>()}>`: 2053 bytes, alignment: 1 bytes
++print-type-size     field `.value`: 2053 bytes
++print-type-size type: `std::mem::MaybeUninit<{async fn body of calls_fut<{async fn body of big_fut()}>()}>`: 2053 bytes, alignment: 1 bytes
++print-type-size     variant `MaybeUninit`: 2053 bytes
+ print-type-size         field `.uninit`: 0 bytes
+-print-type-size         field `.value`: 3077 bytes
+-print-type-size type: `{async fn body of calls_fut<{async fn body of big_fut()}>()}`: 3077 bytes, alignment: 1 bytes
++print-type-size         field `.value`: 2053 bytes
++print-type-size type: `{async fn body of calls_fut<{async fn body of big_fut()}>()}`: 2053 bytes, alignment: 1 bytes
+ print-type-size     discriminant: 1 bytes
+ print-type-size     variant `Unresumed`: 1025 bytes
+ print-type-size         upvar `.fut`: 1025 bytes
+ print-type-size     variant `Suspend0`: 2052 bytes
+ print-type-size         upvar `.fut`: 1025 bytes
+-print-type-size         local `.fut`: 1025 bytes
+ print-type-size         local `..coroutine_field4`: 1 bytes, type: bool
++print-type-size         local `.fut`: 1025 bytes
+ print-type-size         local `.__awaitee`: 1 bytes, type: {async fn body of wait()}
+-print-type-size     variant `Suspend1`: 3076 bytes
++print-type-size     variant `Suspend1`: 2051 bytes
+ print-type-size         upvar `.fut`: 1025 bytes
+-print-type-size         padding: 1025 bytes
+-print-type-size         local `..coroutine_field4`: 1 bytes, alignment: 1 bytes, type: bool
++print-type-size         local `..coroutine_field4`: 1 bytes, type: bool
+ print-type-size         local `.__awaitee`: 1025 bytes, type: {async fn body of big_fut()}
+ print-type-size     variant `Suspend2`: 2052 bytes
+ print-type-size         upvar `.fut`: 1025 bytes
+-print-type-size         local `.fut`: 1025 bytes
+ print-type-size         local `..coroutine_field4`: 1 bytes, type: bool
++print-type-size         local `.fut`: 1025 bytes
+ print-type-size         local `.__awaitee`: 1 bytes, type: {async fn body of wait()}
+ print-type-size     variant `Returned`: 1025 bytes
+ print-type-size         upvar `.fut`: 1025 bytes
+diff --git a/tests/ui/async-await/async-drop/coroutine-layout-overlap.rs b/tests/ui/async-await/async-drop/coroutine-layout-overlap.rs
+new file mode 100644
+--- /dev/null
++++ b/tests/ui/async-await/async-drop/coroutine-layout-overlap.rs
+@@ -0,0 +1,125 @@
++//@ run-pass
++//@ revisions: default opt
++//@ [opt] compile-flags: -O
++//@ edition: 2021
++
++#![feature(async_drop)]
++#![allow(incomplete_features)]
++
++use std::future::{AsyncDrop, Future, async_drop_in_place};
++use std::hint::black_box;
++use std::pin::{Pin, pin};
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::task::{Context, Poll, Waker};
++
++static ASYNC_DROPS: AtomicUsize = AtomicUsize::new(0);
++
++#[repr(align(16))]
++struct AlignedZst;
++
++struct BigGuard {
++    buf: [u8; 4096],
++    tag: u8,
++}
++
++impl Drop for BigGuard {
++    fn drop(&mut self) {}
++}
++
++impl AsyncDrop for BigGuard {
++    async fn drop(self: Pin<&mut Self>) {
++        // Verify buffer was not corrupted by another overlapping local.
++        assert!(self.buf.iter().all(|&b| b == self.tag));
++        ASYNC_DROPS.fetch_add(1, Ordering::SeqCst);
++        YieldOnce(false).await;
++        assert!(self.buf.iter().all(|&b| b == self.tag));
++    }
++}
++
++struct YieldOnce(bool);
++
++impl Future for YieldOnce {
++    type Output = ();
++    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
++        if self.0 {
++            Poll::Ready(())
++        } else {
++            self.0 = true;
++            Poll::Pending
++        }
++    }
++}
++
++async fn leaf(tag: u8) -> usize {
++    let g = BigGuard { buf: [tag; 4096], tag };
++    YieldOnce(false).await;
++    assert!(g.buf.iter().all(|&b| b == tag));
++    tag as usize
++}
++
++async fn seq_awaits() -> usize {
++    let a = leaf(1).await;
++    let b = leaf(2).await;
++    let c = leaf(3).await;
++    let d = leaf(4).await;
++    a + b + c + d
++}
++
++async fn match_awaits(arm: usize) -> usize {
++    match arm {
++        0 => leaf(10).await,
++        1 => leaf(20).await,
++        2 => leaf(30).await,
++        _ => leaf(40).await,
++    }
++}
++
++async fn aligned_zst_and_awaits() -> usize {
++    let z = AlignedZst;
++    let x = black_box([7u8; 32]);
++    let a = leaf(5).await;
++    let _ = (black_box(&z), x[0]);
++    let b = leaf(6).await;
++    a + b + x[31] as usize
++}
++
++fn drive<F: Future>(fut: F) -> F::Output {
++    let mut fut = pin!(fut);
++    let waker = Waker::noop();
++    let mut cx = Context::from_waker(waker);
++    loop {
++        if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
++            return v;
++        }
++    }
++}
++
++fn main() {
++    let sz_leaf = std::mem::size_of_val(&leaf(0));
++    let sz_seq = std::mem::size_of_val(&seq_awaits());
++    let sz_match = std::mem::size_of_val(&match_awaits(0));
++    let sz_zst = std::mem::size_of_val(&aligned_zst_and_awaits());
++
++    // Sequential and match-arm `.await`s must overlap rather than sum.
++    assert!(sz_seq < sz_leaf + 512, "seq_awaits inflated: {sz_seq} vs leaf {sz_leaf}");
++    assert!(sz_match < sz_leaf + 512, "match_awaits inflated: {sz_match} vs leaf {sz_leaf}");
++    assert!(sz_zst < sz_leaf + 512, "aligned_zst_and_awaits inflated: {sz_zst} vs leaf {sz_leaf}");
++
++    assert_eq!(drive(seq_awaits()), 10);
++    assert_eq!(drive(match_awaits(2)), 30);
++    assert_eq!(drive(aligned_zst_and_awaits()), 18);
++    assert_eq!(ASYNC_DROPS.load(Ordering::SeqCst), 7);
++
++    // Cancel mid-flight via `async_drop_in_place` and verify overlapped state stays intact.
++    {
++        let mut fut = Box::pin(seq_awaits());
++        let waker = Waker::noop();
++        let mut cx = Context::from_waker(waker);
++        assert!(fut.as_mut().poll(&mut cx).is_pending());
++        unsafe {
++            let dtor = async_drop_in_place(fut.as_mut().get_unchecked_mut());
++            drive(dtor);
++        }
++    }
++    assert_eq!(ASYNC_DROPS.load(Ordering::SeqCst), 8);
++}

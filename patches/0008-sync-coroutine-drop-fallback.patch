@@ -1,0 +1,1163 @@
+diff --git a/compiler/rustc_mir_transform/src/coroutine/drop.rs b/compiler/rustc_mir_transform/src/coroutine/drop.rs
+--- a/compiler/rustc_mir_transform/src/coroutine/drop.rs
++++ b/compiler/rustc_mir_transform/src/coroutine/drop.rs
+@@ -176,6 +176,293 @@
+     insert_term_block(body, term)
+ }
+ 
++/// Rewrites `build_async_drop` subgraphs in a cloned coroutine body so that synchronous
++/// `coroutine_drop` executes sync destructors instead of polling futures or referencing `CTX_ARG`.
++///
++/// Returns a map from mid-async-drop suspension state discriminants (`S_adrop`) to the cleanup
++/// `(fut_place, drop_ty, is_destructor_only, cont_target, unwind)` that should run when dropping
++/// the coroutine from that state.
++fn rewrite_async_drops_for_sync<'tcx>(
++    tcx: TyCtxt<'tcx>,
++    transform: &TransformVisitor<'tcx>,
++    body: &mut Body<'tcx>,
++) -> rustc_data_structures::fx::FxHashMap<
++    usize,
++    (Place<'tcx>, Ty<'tcx>, bool, BasicBlock, UnwindAction),
++> {
++    use rustc_data_structures::fx::FxHashMap;
++    use rustc_span::{DUMMY_SP, dummy_spanned};
++
++    let async_drop_in_place_fn = tcx.lang_items().async_drop_in_place_fn();
++    let async_drop_drop_fn =
++        tcx.lang_items().async_drop_trait().map(|tr| tcx.associated_item_def_ids(tr)[0]);
++    let pin_new_unchecked_fn = tcx.lang_items().new_unchecked_fn();
++    let future_poll_fn = tcx.lang_items().future_poll_fn();
++
++    let (Some(poll_did), Some(poll_ready_did), Some(poll_pending_did)) = (
++        tcx.lang_items().poll(),
++        tcx.lang_items().poll_ready_variant(),
++        tcx.lang_items().poll_pending_variant(),
++    ) else {
++        return FxHashMap::default();
++    };
++    let poll_adt = tcx.adt_def(poll_did);
++    let poll_enum = Ty::new_adt(tcx, poll_adt, tcx.mk_args(&[tcx.types.unit.into()]));
++    let poll_ready_discr = poll_enum
++        .discriminant_for_variant(tcx, poll_adt.variant_index_with_id(poll_ready_did))
++        .unwrap()
++        .val;
++    let poll_pending_discr = poll_enum
++        .discriminant_for_variant(tcx, poll_adt.variant_index_with_id(poll_pending_did))
++        .unwrap()
++        .val;
++
++    let preds = body.basic_blocks.predecessors().clone();
++
++    // Inspect a single `build_pin_poll_yield_loop` subgraph starting at `pin_bb`.
++    // Returns `(ready_target, yield_state)`.
++    let inspect_poll_loop = |body: &Body<'tcx>, pin_bb: BasicBlock| -> Option<(BasicBlock, usize)> {
++        let TerminatorKind::Call { func, target: Some(after_pin_bb), .. } =
++            &body.basic_blocks[pin_bb].terminator.kind
++        else {
++            return None;
++        };
++        let ty::FnDef(pin_did, _) = func.ty(&body.local_decls, tcx).kind() else {
++            return None;
++        };
++        if Some(pin_did) != pin_new_unchecked_fn {
++            return None;
++        }
++        // `eliminate_get_context_calls` replaced `GetContext` with a `Goto(poll_bb)`.
++        let TerminatorKind::Goto { target: poll_bb, .. } =
++            &body.basic_blocks[*after_pin_bb].terminator.kind
++        else {
++            return None;
++        };
++        let TerminatorKind::Call { func, target: Some(switch_bb), .. } =
++            &body.basic_blocks[*poll_bb].terminator.kind
++        else {
++            return None;
++        };
++        let ty::FnDef(poll_fn_did, _) = func.ty(&body.local_decls, tcx).kind() else {
++            return None;
++        };
++        if Some(poll_fn_did) != future_poll_fn {
++            return None;
++        }
++        let TerminatorKind::SwitchInt { targets, .. } =
++            &body.basic_blocks[*switch_bb].terminator.kind
++        else {
++            return None;
++        };
++        let mut ready_bb = None;
++        let mut yield_bb = None;
++        for (val, tgt) in targets.iter() {
++            if val == poll_ready_discr {
++                ready_bb = Some(tgt);
++            } else if val == poll_pending_discr {
++                yield_bb = Some(tgt);
++            }
++        }
++        let (ready_bb, yield_bb) = (ready_bb?, yield_bb?);
++        // `TransformVisitor` turned `Yield` into `set_discr(state); _0 = Poll::Pending; return;`.
++        let yield_state = body.basic_blocks[yield_bb].statements.iter().rev().find_map(|stmt| {
++            if let StatementKind::SetDiscriminant { variant_index, .. } = &stmt.kind {
++                Some(variant_index.as_usize())
++            } else {
++                None
++            }
++        })?;
++        // Return `ready_bb` directly: `SimplifyCfg::MakeShim` may have already merged `succ`
++        // into `succ_with_dead` on `AsyncDropGlue` shims, so `ready_bb` is not always a `Goto`.
++        Some((ready_bb, yield_state))
++    };
++
++    struct AsyncDropRewrite<'tcx> {
++        pin_obj_bb: BasicBlock,
++        is_destructor_only: bool,
++        drop_ty: Ty<'tcx>,
++        fut_place: Place<'tcx>,
++        succ_target: BasicBlock,
++        pin_unwind: UnwindAction,
++        ref_stmt_idx: usize,
++        orig_place: Place<'tcx>,
++        obj_ref_place: Place<'tcx>,
++        adrop_states: Vec<(usize, BasicBlock)>,
++    }
++
++    let mut rewrites = Vec::new();
++    for (call_drop_bb, bb_data) in body.basic_blocks.iter_enumerated() {
++        let TerminatorKind::Call {
++            func,
++            destination: fut_place,
++            target: Some(succ_yield_loop),
++            call_source: CallSource::Misc,
++            ..
++        } = &bb_data.terminator.kind
++        else {
++            continue;
++        };
++        let ty::FnDef(fn_did, fn_args) = func.ty(&body.local_decls, tcx).kind() else {
++            continue;
++        };
++        let is_destructor_only = if Some(fn_did) == async_drop_in_place_fn {
++            false
++        } else if Some(fn_did) == async_drop_drop_fn {
++            true
++        } else {
++            continue;
++        };
++
++        let drop_ty = fn_args.skip_binder().type_at(0);
++        let &[pin_obj_bb] = preds[call_drop_bb].as_slice() else {
++            continue;
++        };
++        let pin_data = &body.basic_blocks[pin_obj_bb];
++        let TerminatorKind::Call {
++            func: pin_func,
++            args: pin_args,
++            target: Some(pin_tgt),
++            unwind: pin_unwind,
++            call_source: CallSource::Misc,
++            ..
++        } = &pin_data.terminator.kind
++        else {
++            continue;
++        };
++        if *pin_tgt != call_drop_bb {
++            continue;
++        }
++        let ty::FnDef(pin_did, _) = pin_func.ty(&body.local_decls, tcx).kind() else {
++            continue;
++        };
++        if Some(pin_did) != pin_new_unchecked_fn {
++            continue;
++        }
++        let [pin_arg] = &**pin_args else {
++            continue;
++        };
++        let Some(obj_ref_place) = pin_arg.node.place() else {
++            continue;
++        };
++        let Some((ref_stmt_idx, orig_place)) =
++            pin_data.statements.iter().enumerate().rev().find_map(|(idx, stmt)| {
++                if let StatementKind::Assign(assign) = &stmt.kind
++                    && let (lhs, Rvalue::Ref(_, _, place)) = &**assign
++                    && *lhs == obj_ref_place
++                {
++                    Some((idx, *place))
++                } else {
++                    None
++                }
++            })
++        else {
++            continue;
++        };
++
++        let Some((ready_target_1, state_1)) = inspect_poll_loop(body, *succ_yield_loop) else {
++            continue;
++        };
++        let point_1 = transform
++            .suspension_points
++            .iter()
++            .find(|p| p.state == state_1)
++            .unwrap_or_else(|| bug!("missing suspension point for async drop state {state_1}"));
++        let drop_bb_1 = point_1
++            .drop
++            .unwrap_or_else(|| bug!("missing drop edge for async drop state {state_1}"));
++        let next_pin_bb = match body.basic_blocks[drop_bb_1].terminator.kind {
++            TerminatorKind::Goto { target, .. } => target,
++            TerminatorKind::Call { .. } => drop_bb_1,
++            ref kind => bug!("expected Goto or Call in {drop_bb_1:?}, found {kind:?}"),
++        };
++        let adrop_states = if next_pin_bb == *succ_yield_loop {
++            // Single-loop (`dropline` was `None`): `succ_yield_loop` is `drop_pin_bb`.
++            vec![(state_1, ready_target_1)]
++        } else {
++            // Dual-loop (`dropline` was `Some`): `succ_yield_loop` is the normal loop and
++            // `next_pin_bb` is `drop_pin_bb`. Sync-dropping from either state must continue
++            // to `dropline_target` rather than resuming mainline execution at `ready_target_1`.
++            let (dropline_target, state_drop) = inspect_poll_loop(body, next_pin_bb)
++                .unwrap_or_else(|| {
++                    bug!("malformed secondary async drop poll loop at {next_pin_bb:?}")
++                });
++            vec![(state_1, dropline_target), (state_drop, dropline_target)]
++        };
++
++        rewrites.push(AsyncDropRewrite {
++            pin_obj_bb,
++            is_destructor_only,
++            drop_ty,
++            fut_place: *fut_place,
++            succ_target: ready_target_1,
++            pin_unwind: *pin_unwind,
++            ref_stmt_idx,
++            orig_place,
++            obj_ref_place,
++            adrop_states,
++        });
++    }
++
++    let mut state_map = FxHashMap::default();
++    for rw in rewrites {
++        for (state, cont_target) in rw.adrop_states {
++            state_map.insert(
++                state,
++                (rw.fut_place, rw.drop_ty, rw.is_destructor_only, cont_target, rw.pin_unwind),
++            );
++        }
++
++        if rw.is_destructor_only {
++            let has_sync_dtor = match rw.drop_ty.kind() {
++                ty::Adt(adt_def, _) => adt_def.destructor(tcx).is_some(),
++                _ => false,
++            };
++            if has_sync_dtor {
++                let drop_trait = tcx.require_lang_item(LangItem::Drop, DUMMY_SP);
++                let drop_fn = tcx.associated_item_def_ids(drop_trait)[0];
++                let source_info = body.basic_blocks[rw.pin_obj_bb].terminator.source_info;
++                let unit_temp = Place::from(
++                    body.local_decls.push(LocalDecl::with_source_info(tcx.types.unit, source_info)),
++                );
++                body.basic_blocks_mut()[rw.pin_obj_bb].terminator = Terminator {
++                    source_info,
++                    kind: TerminatorKind::Call {
++                        func: Operand::function_handle(
++                            tcx,
++                            drop_fn,
++                            &[rw.drop_ty.into()],
++                            source_info.span,
++                        ),
++                        args: [dummy_spanned(Operand::Move(rw.obj_ref_place))].into(),
++                        destination: unit_temp,
++                        target: Some(rw.succ_target),
++                        unwind: rw.pin_unwind,
++                        call_source: CallSource::Misc,
++                        fn_span: source_info.span,
++                    },
++                };
++            } else {
++                let pin_bb = &mut body.basic_blocks_mut()[rw.pin_obj_bb];
++                pin_bb.statements[rw.ref_stmt_idx].make_nop(true);
++                pin_bb.terminator.kind = TerminatorKind::goto(rw.succ_target);
++            }
++        } else {
++            let pin_bb = &mut body.basic_blocks_mut()[rw.pin_obj_bb];
++            pin_bb.statements[rw.ref_stmt_idx].make_nop(true);
++            pin_bb.terminator.kind = TerminatorKind::Drop {
++                place: rw.orig_place,
++                target: rw.succ_target,
++                unwind: rw.pin_unwind,
++                replace: false,
++                drop: None,
++            };
++        }
++    }
++
++    state_map
++}
++
+ #[tracing::instrument(level = "trace", skip(tcx, transform, body))]
+ pub(super) fn create_coroutine_drop_shim<'tcx>(
+     tcx: TyCtxt<'tcx>,
+@@ -183,6 +470,7 @@
+     coroutine_ty: Ty<'tcx>,
+     body: &Body<'tcx>,
+     drop_clean: BasicBlock,
++    has_async_drops: bool,
+ ) -> Body<'tcx> {
+     let mut body = body.clone();
+     // Take the coroutine info out of the body, since the drop shim is
+@@ -195,6 +483,58 @@
+     let source_info = SourceInfo::outermost(body.span);
+ 
+     let mut cases = create_cases(&mut body, transform, Operation::Drop);
++    if has_async_drops {
++        let adrop_map = rewrite_async_drops_for_sync(tcx, transform, &mut body);
++        for (state, case_bb) in &mut cases {
++            if let Some(&(fut_place, drop_ty, is_destructor_only, cont_target, unwind)) =
++                adrop_map.get(state)
++            {
++                let drop_place = if !is_destructor_only && drop_ty.is_coroutine() {
++                    // `async_drop_in_place<Coro>::{closure}` is a proxy holding `&mut Coro`
++                    // whose `DropGlue` is a no-op to avoid double-dropping standalone handles.
++                    // When the enclosing coroutine is sync-dropped at `S_adrop`, peel the
++                    // proxy chain so the owned inner coroutine is dropped synchronously.
++                    let fut_ty = fut_place.ty(&body.local_decls, tcx).ty;
++                    let mut cur_place = fut_place;
++                    let mut stmts = ThinVec::new();
++                    let mut cur_ty = fut_ty;
++                    while let ty::Coroutine(def_id, args) = cur_ty.kind()
++                        && tcx.is_async_drop_in_place_coroutine(def_id)
++                    {
++                        let next_ty = args.first().unwrap().expect_ty();
++                        if !next_ty.is_coroutine() {
++                            break;
++                        }
++                        let ref_ty = Ty::new_mut_ref(tcx, tcx.lifetimes.re_erased, next_ty);
++                        let field_place = tcx.mk_place_field(cur_place, FieldIdx::ZERO, ref_ty);
++                        let ref_local =
++                            body.local_decls.push(LocalDecl::with_source_info(ref_ty, source_info));
++                        stmts.push(Statement::new(
++                            source_info,
++                            StatementKind::Assign(Box::new((
++                                Place::from(ref_local),
++                                Rvalue::Use(Operand::Move(field_place), WithRetag::Yes),
++                            ))),
++                        ));
++                        cur_place = tcx.mk_place_deref(Place::from(ref_local));
++                        cur_ty = next_ty;
++                    }
++                    body.basic_blocks_mut()[*case_bb].statements.extend(stmts);
++                    cur_place
++                } else {
++                    fut_place
++                };
++                let block = &mut body.basic_blocks_mut()[*case_bb];
++                block.terminator.kind = TerminatorKind::Drop {
++                    place: drop_place,
++                    target: cont_target,
++                    unwind,
++                    replace: false,
++                    drop: None,
++                };
++            }
++        }
++    }
+ 
+     cases.insert(0, (CoroutineArgs::UNRESUMED, drop_clean));
+ 
+@@ -212,6 +552,20 @@
+     }
+ 
+     // Replace the return variable and initialize it once for all return paths.
++    // On async-drop coroutines (notably `AsyncDropGlue`), `dropline` can reach a
++    // `TerminatorKind::Return` block where `TransformVisitor` wrote `Poll::Ready(())`
++    // to `RETURN_PLACE`; strip those assignments before changing `RETURN_PLACE` to `()`.
++    if has_async_drops {
++        for block in body.basic_blocks_mut() {
++            for stmt in &mut block.statements {
++                if let StatementKind::Assign(assign) = &stmt.kind
++                    && assign.0.local == RETURN_PLACE
++                {
++                    stmt.make_nop(true);
++                }
++            }
++        }
++    }
+     body.local_decls[RETURN_PLACE] = LocalDecl::with_source_info(tcx.types.unit, source_info);
+     body.basic_blocks_mut()[START_BLOCK].statements.push(Statement::new(
+         source_info,
+@@ -230,6 +584,22 @@
+     // unrelated code from the resume part of the function
+     simplify::remove_dead_blocks(&mut body);
+ 
++    if cfg!(debug_assertions) {
++        struct NoCtxArgVisitor;
++        impl<'tcx> Visitor<'tcx> for NoCtxArgVisitor {
++            fn visit_local(&mut self, local: Local, _: PlaceContext, location: Location) {
++                assert_ne!(
++                    local, CTX_ARG,
++                    "sync coroutine_drop shim unexpectedly references CTX_ARG at {location:?}"
++                );
++            }
++        }
++        let mut vis = NoCtxArgVisitor;
++        for (bb, data) in body.basic_blocks.iter_enumerated() {
++            vis.visit_basic_block_data(bb, data);
++        }
++    }
++
+     // Run derefer to fix Derefs that are not in the first place
+     deref_finder(tcx, &mut body, false);
+ 
+diff --git a/compiler/rustc_mir_transform/src/coroutine/mod.rs b/compiler/rustc_mir_transform/src/coroutine/mod.rs
+--- a/compiler/rustc_mir_transform/src/coroutine/mod.rs
++++ b/compiler/rustc_mir_transform/src/coroutine/mod.rs
+@@ -1244,6 +1244,7 @@
+         // the unresumed state.
+         // This is expanded to a drop ladder in `elaborate_coroutine_drops`.
+         let drop_clean = insert_clean_drop(tcx, body, has_async_drops);
++        let drop_clean_sync = has_async_drops.then(|| insert_clean_drop(tcx, body, false));
+ 
+         if let Some(dumper) = MirDumper::new(tcx, "coroutine_pre-elab", body) {
+             dumper.dump_mir(body);
+@@ -1262,14 +1263,25 @@
+ 
+         // Create a copy of our MIR and use it to create the drop shim for the coroutine
+         if has_async_drops {
+-            // If coroutine has async drops, generating async drop shim
+-            let drop_shim =
++            let drop_shim_async =
+                 create_coroutine_drop_shim_async(tcx, &transform, body, drop_clean, can_unwind);
+-            body.coroutine.as_mut().unwrap().coroutine_drop_async = Some(drop_shim);
++            body.coroutine.as_mut().unwrap().coroutine_drop_async = Some(drop_shim_async);
++
++            // Always generate a synchronous fallback drop shim so sync-dropping a coroutine
++            // with async drops cleans up live locals instead of becoming a no-op.
++            let drop_shim = create_coroutine_drop_shim(
++                tcx,
++                &transform,
++                coroutine_ty,
++                body,
++                drop_clean_sync.unwrap(),
++                true,
++            );
++            body.coroutine.as_mut().unwrap().coroutine_drop = Some(drop_shim);
+         } else {
+             // If coroutine has no async drops, generating sync drop shim
+             let drop_shim =
+-                create_coroutine_drop_shim(tcx, &transform, coroutine_ty, body, drop_clean);
++                create_coroutine_drop_shim(tcx, &transform, coroutine_ty, body, drop_clean, false);
+             body.coroutine.as_mut().unwrap().coroutine_drop = Some(drop_shim);
+ 
+             // For coroutine with sync drop, generating async proxy for `future_drop_poll` call
+diff --git a/compiler/rustc_mir_transform/src/elaborate_drop.rs b/compiler/rustc_mir_transform/src/elaborate_drop.rs
+--- a/compiler/rustc_mir_transform/src/elaborate_drop.rs
++++ b/compiler/rustc_mir_transform/src/elaborate_drop.rs
+@@ -3,14 +3,15 @@
+ use itertools::Itertools;
+ use rustc_abi::{FIRST_VARIANT, FieldIdx, VariantIdx};
+ use rustc_attr_ir::lang_items::LangItem;
++use rustc_data_structures::fx::FxHashSet;
+ use rustc_data_structures::thin_vec::{ThinVec, thin_vec};
+ use rustc_hir::def_id::LOCAL_CRATE;
+-use rustc_hir::{CoroutineDesugaring, CoroutineKind};
++use rustc_hir::{CoroutineDesugaring, CoroutineKind, OpaqueTyOrigin, RpitContext};
+ use rustc_index::Idx;
+ use rustc_middle::mir::*;
+ use rustc_middle::ty::adjustment::PointerCoercion;
+ use rustc_middle::ty::util::{Discr, IntTypeExt};
+-use rustc_middle::ty::{self, GenericArgs, Ty, TyCtxt};
++use rustc_middle::ty::{self, EarlyBinder, GenericArgs, Ty, TyCtxt};
+ use rustc_mir_dataflow::DropFlagState;
+ use rustc_span::{DUMMY_SP, bug, dummy_spanned, span_bug};
+ use tracing::{debug, instrument};
+@@ -700,6 +701,7 @@
+             drop_ty.is_async_drop(self.tcx(), self.elaborator.typing_env())
+         } else {
+             drop_ty.needs_async_drop(self.tcx(), self.elaborator.typing_env())
++                && ty_may_need_async_drop(self.tcx(), self.elaborator.typing_env(), drop_ty)
+         };
+ 
+         // Async drop in libstd/libcore would become insta-stable — catch that mistake.
+@@ -1676,3 +1678,110 @@
+         Statement::new(self.source_info, StatementKind::StorageDead(local))
+     }
+ }
++
++/// Refines `needs_async_drop` by inspecting `mir_coroutine_witnesses` for nested
++/// coroutines so pure-sync async call chains do not spuriously trigger async drop.
++fn ty_may_need_async_drop<'tcx>(
++    tcx: TyCtxt<'tcx>,
++    typing_env: ty::TypingEnv<'tcx>,
++    root_ty: Ty<'tcx>,
++) -> bool {
++    const MAX_STEPS: usize = 4096;
++
++    let mut worklist = vec![root_ty];
++    let mut visited = FxHashSet::default();
++    let mut steps = 0;
++
++    while let Some(ty) = worklist.pop() {
++        let ty = tcx
++            .try_normalize_erasing_regions(typing_env, ty::Unnormalized::new_wip(ty))
++            .unwrap_or_else(|_| tcx.erase_and_anonymize_regions(ty));
++        if !visited.insert(ty) {
++            continue;
++        }
++        steps += 1;
++        if steps > MAX_STEPS {
++            return true;
++        }
++
++        match ty.kind() {
++            ty::Bool
++            | ty::Char
++            | ty::Int(_)
++            | ty::Uint(_)
++            | ty::Float(_)
++            | ty::Str
++            | ty::Ref(..)
++            | ty::RawPtr(..)
++            | ty::FnDef(..)
++            | ty::FnPtr(..)
++            | ty::Never
++            | ty::Foreign(_)
++            | ty::Error(_) => {}
++            ty::Adt(adt_def, args) => {
++                if adt_def.is_manually_drop() || adt_def.is_phantom_data() {
++                    continue;
++                }
++                if adt_def.async_destructor(tcx).is_some() {
++                    return true;
++                }
++                if adt_def.is_union() {
++                    continue;
++                }
++                if adt_def.is_box() {
++                    match args.as_slice() {
++                        [boxed_ty, allocator_ty] => {
++                            worklist.push(allocator_ty.expect_ty());
++                            let boxed_ty = boxed_ty.expect_ty();
++                            if !matches!(boxed_ty.kind(), ty::Dynamic(..) | ty::Error(_)) {
++                                worklist.push(boxed_ty);
++                            }
++                        }
++                        _ => return true,
++                    }
++                } else {
++                    worklist.extend(
++                        adt_def.all_fields().map(|f| f.ty(tcx, args).skip_norm_wip()),
++                    );
++                }
++            }
++            ty::Tuple(elems) => worklist.extend(elems.iter()),
++            ty::Array(elem, _) | ty::Slice(elem) => worklist.push(elem),
++            ty::Closure(_, args) => worklist.extend(args.as_closure().upvar_tys()),
++            ty::CoroutineClosure(_, args) => {
++                worklist.extend(args.as_coroutine_closure().upvar_tys())
++            }
++            ty::Pat(base, _) => worklist.push(base),
++            ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, args, .. }) => {
++                match tcx.opaque_ty_origin(def_id) {
++                    OpaqueTyOrigin::FnReturn {
++                        parent,
++                        in_trait_or_impl: Some(RpitContext::Trait),
++                    }
++                    | OpaqueTyOrigin::AsyncFn {
++                        parent,
++                        in_trait_or_impl: Some(RpitContext::Trait),
++                    } if !tcx.defaultness(parent).has_value() => return true,
++                    _ => {}
++                }
++                worklist.push(tcx.type_of(def_id).instantiate(tcx, args).skip_norm_wip());
++            }
++            ty::Coroutine(def_id, args) => {
++                worklist.extend(args.as_coroutine().upvar_tys());
++                worklist.push(args.as_coroutine().resume_ty());
++                if let Some(witness) = tcx.mir_coroutine_witnesses(def_id) {
++                    for field in &witness.field_tys {
++                        worklist.push(
++                            EarlyBinder::bind(tcx, field.ty).instantiate(tcx, args).skip_norm_wip(),
++                        );
++                    }
++                } else {
++                    return true;
++                }
++            }
++            _ => return true,
++        }
++    }
++
++    false
++}
+diff --git a/compiler/rustc_mir_transform/src/shim.rs b/compiler/rustc_mir_transform/src/shim.rs
+--- a/compiler/rustc_mir_transform/src/shim.rs
++++ b/compiler/rustc_mir_transform/src/shim.rs
+@@ -80,33 +80,50 @@
+         ty::ShimKind::DropGlue(def_id, ty) => {
+             // FIXME(#91576): Drop shims for coroutines aren't subject to the MIR passes at the end
+             // of this function. Is this intentional?
+-            if let Some(ty::Coroutine(coroutine_def_id, args)) = ty.map(Ty::kind) {
+-                let coroutine_body = tcx.optimized_mir(coroutine_def_id);
++            if let Some(ty) = ty
++                && let ty::Coroutine(coroutine_def_id, args) = ty.kind()
++            {
++                let mut body = if tcx.is_async_drop_in_place_coroutine(coroutine_def_id) {
++                    let drop_ty = args.first().unwrap().expect_ty();
++                    assert!(
++                        !drop_ty.is_coroutine(),
++                        "unexpected DropGlue shim for async_drop_in_place of coroutine {drop_ty}"
++                    );
++                    let glue_body =
++                        tcx.mir_shims(ty::ShimKind::AsyncDropGlue(coroutine_def_id, ty));
++                    let mut body = glue_body.coroutine_drop().unwrap().clone();
++                    // `AsyncDropGlue` already ran `MentionedItems` before `StateTransform`.
++                    body.mentioned_items = None;
++                    body
++                } else {
++                    let coroutine_body = tcx.optimized_mir(coroutine_def_id);
+ 
+-                let ty::Coroutine(_, id_args) = tcx.type_of(coroutine_def_id).skip_binder().kind()
+-                else {
+-                    bug!()
+-                };
++                    let ty::Coroutine(_, id_args) =
++                        tcx.type_of(coroutine_def_id).skip_binder().kind()
++                    else {
++                        bug!()
++                    };
+ 
+-                // If this is a regular coroutine, grab its drop shim. If this is a coroutine
+-                // that comes from a coroutine-closure, and the kind ty differs from the "maximum"
+-                // kind that it supports, then grab the appropriate drop shim. This ensures that
+-                // the future returned by `<[coroutine-closure] as AsyncFnOnce>::call_once` will
+-                // drop the coroutine-closure's upvars.
+-                let body = if id_args.as_coroutine().kind_ty() == args.as_coroutine().kind_ty() {
+-                    coroutine_body.coroutine_drop().unwrap()
+-                } else {
+-                    assert_eq!(
+-                        args.as_coroutine().kind_ty().to_opt_closure_kind().unwrap(),
+-                        ty::ClosureKind::FnOnce
+-                    );
+-                    tcx.optimized_mir(tcx.coroutine_by_move_body_def_id(coroutine_def_id))
+-                        .coroutine_drop()
+-                        .unwrap()
+-                };
++                    // If this is a regular coroutine, grab its drop shim. If this is a coroutine
++                    // that comes from a coroutine-closure, and the kind ty differs from the "maximum"
++                    // kind that it supports, then grab the appropriate drop shim. This ensures that
++                    // the future returned by `<[coroutine-closure] as AsyncFnOnce>::call_once` will
++                    // drop the coroutine-closure's upvars.
++                    let body = if id_args.as_coroutine().kind_ty() == args.as_coroutine().kind_ty()
++                    {
++                        coroutine_body.coroutine_drop().unwrap()
++                    } else {
++                        assert_eq!(
++                            args.as_coroutine().kind_ty().to_opt_closure_kind().unwrap(),
++                            ty::ClosureKind::FnOnce
++                        );
++                        tcx.optimized_mir(tcx.coroutine_by_move_body_def_id(coroutine_def_id))
++                            .coroutine_drop()
++                            .unwrap()
++                    };
+ 
+-                let mut body =
+-                    EarlyBinder::bind(tcx, body.clone()).instantiate(tcx, args).skip_norm_wip();
++                    EarlyBinder::bind(tcx, body.clone()).instantiate(tcx, args).skip_norm_wip()
++                };
+                 debug!("make_shim({:?}) = {:?}", shim, body);
+ 
+                 pm::run_passes(
+diff --git a/compiler/rustc_ty_utils/src/instance.rs b/compiler/rustc_ty_utils/src/instance.rs
+--- a/compiler/rustc_ty_utils/src/instance.rs
++++ b/compiler/rustc_ty_utils/src/instance.rs
+@@ -39,10 +39,14 @@
+             let shim = if ty.needs_drop(tcx, typing_env) {
+                 debug!(" => nontrivial drop glue");
+                 match ty.kind() {
+-                    ty::Coroutine(coroutine_def_id, ..) => {
+-                        // FIXME: sync drop of coroutine with async drop (generate both versions?)
+-                        // Currently just ignored
+-                        if tcx.optimized_mir(coroutine_def_id).coroutine_drop_async().is_some() {
++                    ty::Coroutine(coroutine_def_id, args) => {
++                        // `async_drop_in_place<Coro>::{closure}` only holds `&mut Coro` and
++                        // delegates polling to `Coro::future_drop_poll`. Sync-dropping this
++                        // handle must be a no-op so dropping both the handle and `Coro` does
++                        // not double-drop `Coro`.
++                        if tcx.is_async_drop_in_place_coroutine(coroutine_def_id)
++                            && args.first().unwrap().expect_ty().is_coroutine()
++                        {
+                             ty::ShimKind::DropGlue(def_id, None)
+                         } else {
+                             ty::ShimKind::DropGlue(def_id, Some(ty))
+diff --git a/tests/ui/async-await/async-drop/pure-sync-nested-coroutine-drop.rs b/tests/ui/async-await/async-drop/pure-sync-nested-coroutine-drop.rs
+new file mode 100644
+--- /dev/null
++++ b/tests/ui/async-await/async-drop/pure-sync-nested-coroutine-drop.rs
+@@ -0,0 +1,171 @@
++//@ run-pass
++//@ edition: 2021
++
++#![feature(async_drop)]
++#![allow(incomplete_features, unknown_lints)]
++#![allow(
++    explicit_sync_drop_of_async_drop,
++    implicit_sync_drop_of_async_drop,
++    async_drop_unsized_to_sync_dyn,
++    async_drop_passed_to_sync_api
++)]
++
++use std::future::{AsyncDrop, Future};
++use std::mem;
++use std::pin::Pin;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::task::{Context, Poll, Waker};
++
++struct YieldOnce(bool);
++
++impl Future for YieldOnce {
++    type Output = ();
++
++    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
++        if !self.0 {
++            self.0 = true;
++            Poll::Pending
++        } else {
++            Poll::Ready(())
++        }
++    }
++}
++
++struct SyncGuard(&'static AtomicUsize);
++
++impl Drop for SyncGuard {
++    fn drop(&mut self) {
++        self.0.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++struct AsyncLeaf {
++    sync_drops: &'static AtomicUsize,
++    async_drops: &'static AtomicUsize,
++}
++
++impl Drop for AsyncLeaf {
++    fn drop(&mut self) {
++        self.sync_drops.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++impl AsyncDrop for AsyncLeaf {
++    async fn drop(self: Pin<&mut Self>) {
++        YieldOnce(false).await;
++        self.async_drops.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++async fn inner(counter: &'static AtomicUsize) {
++    let _g = SyncGuard(counter);
++    YieldOnce(false).await;
++}
++
++async fn outer(outer_counter: &'static AtomicUsize, inner_counter: &'static AtomicUsize) {
++    let _g = SyncGuard(outer_counter);
++    inner(inner_counter).await;
++}
++
++async fn outer_with_option(
++    outer_counter: &'static AtomicUsize,
++    inner_counter: &'static AtomicUsize,
++) {
++    let _g = SyncGuard(outer_counter);
++    let fut = Some(inner(inner_counter));
++    if let Some(f) = fut {
++        f.await;
++    }
++}
++
++async fn outer_with_boxed(
++    outer_counter: &'static AtomicUsize,
++    inner_counter: &'static AtomicUsize,
++) {
++    let _g = SyncGuard(outer_counter);
++    let fut = Box::pin(inner(inner_counter));
++    fut.await;
++}
++
++async fn generic_wrapper<F: Future<Output = ()>>(counter: &'static AtomicUsize, f: F) {
++    let _g = SyncGuard(counter);
++    f.await;
++}
++
++async fn coro_with_async_leaf(
++    leaf_sync: &'static AtomicUsize,
++    leaf_async: &'static AtomicUsize,
++) {
++    let _leaf = AsyncLeaf { sync_drops: leaf_sync, async_drops: leaf_async };
++    YieldOnce(false).await;
++}
++
++fn block_on<F: Future>(fut: F) -> F::Output {
++    let waker = Waker::noop();
++    let mut cx = Context::from_waker(&waker);
++    let mut fut = std::pin::pin!(fut);
++    loop {
++        if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
++            return v;
++        }
++    }
++}
++
++fn main() {
++    let waker = Waker::noop();
++    let mut cx = Context::from_waker(&waker);
++
++    // 1. Pure-sync nested coroutine coerced to Pin<Box<dyn Future<Output = ()>>>.
++    {
++        static OUTER_D: AtomicUsize = AtomicUsize::new(0);
++        static INNER_D: AtomicUsize = AtomicUsize::new(0);
++
++        let fut_raw = outer(&OUTER_D, &INNER_D);
++        assert!(
++            mem::size_of_val(&fut_raw) < 256,
++            "pure-sync nested coroutine inflated to {} bytes",
++            mem::size_of_val(&fut_raw)
++        );
++        let mut fut: Pin<Box<dyn Future<Output = ()>>> = Box::pin(fut_raw);
++        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
++        drop(fut);
++        assert_eq!(OUTER_D.load(Ordering::Relaxed), 1);
++        assert_eq!(INNER_D.load(Ordering::Relaxed), 1);
++    }
++
++    // 2. Pure-sync nested coroutine inside Option<inner_fut>.
++    {
++        static OUTER_D: AtomicUsize = AtomicUsize::new(0);
++        static INNER_D: AtomicUsize = AtomicUsize::new(0);
++
++        let mut fut = Box::pin(outer_with_option(&OUTER_D, &INNER_D));
++        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
++        drop(fut);
++        assert_eq!(OUTER_D.load(Ordering::Relaxed), 1);
++        assert_eq!(INNER_D.load(Ordering::Relaxed), 1);
++    }
++
++    // 3. Pure-sync nested coroutine inside Box::pin(inner()).
++    {
++        static OUTER_D: AtomicUsize = AtomicUsize::new(0);
++        static INNER_D: AtomicUsize = AtomicUsize::new(0);
++
++        let mut fut = Box::pin(outer_with_boxed(&OUTER_D, &INNER_D));
++        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
++        drop(fut);
++        assert_eq!(OUTER_D.load(Ordering::Relaxed), 1);
++        assert_eq!(INNER_D.load(Ordering::Relaxed), 1);
++    }
++
++    // 4. Generic wrapper must still preserve AsyncDrop when instantiated with an AsyncDrop future.
++    {
++        static WRAP_S: AtomicUsize = AtomicUsize::new(0);
++        static LEAF_S: AtomicUsize = AtomicUsize::new(0);
++        static LEAF_A: AtomicUsize = AtomicUsize::new(0);
++
++        block_on(generic_wrapper(&WRAP_S, coro_with_async_leaf(&LEAF_S, &LEAF_A)));
++        assert_eq!(WRAP_S.load(Ordering::Relaxed), 1);
++        assert_eq!(LEAF_S.load(Ordering::Relaxed), 0);
++        assert_eq!(LEAF_A.load(Ordering::Relaxed), 1);
++    }
++}
+diff --git a/tests/ui/async-await/async-drop/sync-drop-suspended-coroutine.rs b/tests/ui/async-await/async-drop/sync-drop-suspended-coroutine.rs
+new file mode 100644
+--- /dev/null
++++ b/tests/ui/async-await/async-drop/sync-drop-suspended-coroutine.rs
+@@ -0,0 +1,293 @@
++//@ run-pass
++//@ needs-unwind
++//@ edition: 2024
++
++#![feature(async_drop)]
++#![allow(incomplete_features, unknown_lints, dead_code)]
++#![allow(
++    explicit_sync_drop_of_async_drop,
++    implicit_sync_drop_of_async_drop,
++    async_drop_unsized_to_sync_dyn,
++    async_drop_passed_to_sync_api
++)]
++
++use std::future::{AsyncDrop, Future, async_drop_in_place};
++use std::panic::{AssertUnwindSafe, catch_unwind};
++use std::pin::{Pin, pin};
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::task::{Context, Poll, Waker};
++
++struct YieldOnce(bool);
++
++impl Future for YieldOnce {
++    type Output = ();
++
++    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
++        if !self.0 {
++            self.0 = true;
++            Poll::Pending
++        } else {
++            Poll::Ready(())
++        }
++    }
++}
++
++struct SyncGuard(&'static AtomicUsize);
++
++impl Drop for SyncGuard {
++    fn drop(&mut self) {
++        self.0.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++struct AsyncLeaf {
++    sync_drops: &'static AtomicUsize,
++    async_drops: &'static AtomicUsize,
++}
++
++impl Drop for AsyncLeaf {
++    fn drop(&mut self) {
++        self.sync_drops.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++impl AsyncDrop for AsyncLeaf {
++    async fn drop(self: Pin<&mut Self>) {
++        YieldOnce(false).await;
++        self.async_drops.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++async fn coro_with_both(
++    sync_guard_drops: &'static AtomicUsize,
++    leaf_sync_drops: &'static AtomicUsize,
++    leaf_async_drops: &'static AtomicUsize,
++) {
++    let _sync = SyncGuard(sync_guard_drops);
++    let _leaf = AsyncLeaf { sync_drops: leaf_sync_drops, async_drops: leaf_async_drops };
++    YieldOnce(false).await;
++}
++
++async fn coro_with_upvars(
++    _sync: SyncGuard,
++    _leaf: AsyncLeaf,
++) {
++    YieldOnce(false).await;
++}
++
++async fn coro_for_mid_adrop(
++    first_sync: &'static AtomicUsize,
++    second_sync: &'static AtomicUsize,
++    second_async: &'static AtomicUsize,
++) {
++    let _first = SyncGuard(first_sync);
++    let _second = AsyncLeaf { sync_drops: second_sync, async_drops: second_async };
++    YieldOnce(false).await;
++}
++
++struct MixedAdt {
++    first: SyncGuard,
++    second: AsyncLeaf,
++}
++
++async fn coro_with_mixed_adt(
++    first_sync: &'static AtomicUsize,
++    second_sync: &'static AtomicUsize,
++    second_async: &'static AtomicUsize,
++) {
++    let _m = MixedAdt {
++        first: SyncGuard(first_sync),
++        second: AsyncLeaf { sync_drops: second_sync, async_drops: second_async },
++    };
++    YieldOnce(false).await;
++}
++
++async fn coro_nested_adrop(
++    outer_sync: &'static AtomicUsize,
++    inner_sync: &'static AtomicUsize,
++    inner_async: &'static AtomicUsize,
++) {
++    let _outer = SyncGuard(outer_sync);
++    let inner = coro_with_both(inner_sync, inner_sync, inner_async);
++    inner.await;
++}
++
++fn check_counts(
++    name: &str,
++    sync_guard: &AtomicUsize,
++    leaf_sync: &AtomicUsize,
++    leaf_async: &AtomicUsize,
++    expected_sync: usize,
++    expected_leaf_sync: usize,
++    expected_leaf_async: usize,
++) {
++    assert_eq!(
++        sync_guard.load(Ordering::Relaxed),
++        expected_sync,
++        "{name}: unexpected SyncGuard drop count"
++    );
++    assert_eq!(
++        leaf_sync.load(Ordering::Relaxed),
++        expected_leaf_sync,
++        "{name}: unexpected AsyncLeaf sync Drop count"
++    );
++    assert_eq!(
++        leaf_async.load(Ordering::Relaxed),
++        expected_leaf_async,
++        "{name}: unexpected AsyncLeaf AsyncDrop count"
++    );
++}
++
++fn main() {
++    let waker = Waker::noop();
++    let mut cx = Context::from_waker(&waker);
++
++    // 1. Suspended coroutine coerced to Pin<Box<dyn Future<Output = ()>>> and dropped synchronously.
++    {
++        static SYNC_G: AtomicUsize = AtomicUsize::new(0);
++        static LEAF_S: AtomicUsize = AtomicUsize::new(0);
++        static LEAF_A: AtomicUsize = AtomicUsize::new(0);
++
++        let mut fut: Pin<Box<dyn Future<Output = ()>>> =
++            Box::pin(coro_with_both(&SYNC_G, &LEAF_S, &LEAF_A));
++        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
++        drop(fut);
++        check_counts("dyn suspended", &SYNC_G, &LEAF_S, &LEAF_A, 1, 1, 0);
++    }
++
++    // 2. Suspended coroutine dropped directly without dyn coercion.
++    {
++        static SYNC_G: AtomicUsize = AtomicUsize::new(0);
++        static LEAF_S: AtomicUsize = AtomicUsize::new(0);
++        static LEAF_A: AtomicUsize = AtomicUsize::new(0);
++
++        let mut fut = Box::pin(coro_with_both(&SYNC_G, &LEAF_S, &LEAF_A));
++        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
++        drop(fut);
++        check_counts("direct suspended", &SYNC_G, &LEAF_S, &LEAF_A, 1, 1, 0);
++    }
++
++    // 3. Unresumed coroutine dropped synchronously: captured upvars must run sync Drop.
++    {
++        static SYNC_G: AtomicUsize = AtomicUsize::new(0);
++        static LEAF_S: AtomicUsize = AtomicUsize::new(0);
++        static LEAF_A: AtomicUsize = AtomicUsize::new(0);
++
++        let fut = coro_with_upvars(
++            SyncGuard(&SYNC_G),
++            AsyncLeaf { sync_drops: &LEAF_S, async_drops: &LEAF_A },
++        );
++        drop(fut);
++        check_counts("unresumed upvars", &SYNC_G, &LEAF_S, &LEAF_A, 1, 1, 0);
++    }
++
++    // 4. Panic unwind from sync code holding a suspended AsyncDrop coroutine.
++    {
++        static SYNC_G: AtomicUsize = AtomicUsize::new(0);
++        static LEAF_S: AtomicUsize = AtomicUsize::new(0);
++        static LEAF_A: AtomicUsize = AtomicUsize::new(0);
++
++        let res = catch_unwind(AssertUnwindSafe(|| {
++            let mut fut = pin!(coro_with_both(&SYNC_G, &LEAF_S, &LEAF_A));
++            assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
++            panic!("sync unwind");
++        }));
++        assert!(res.is_err());
++        check_counts("panic unwind", &SYNC_G, &LEAF_S, &LEAF_A, 1, 1, 0);
++    }
++
++    // 5. Mid-async-drop cancellation: start async_drop_in_place on a suspended coroutine,
++    //    poll it once so the coroutine is suspended at S_adrop, then sync-drop it.
++    {
++        static FIRST_S: AtomicUsize = AtomicUsize::new(0);
++        static SECOND_S: AtomicUsize = AtomicUsize::new(0);
++        static SECOND_A: AtomicUsize = AtomicUsize::new(0);
++
++        let mut fut = Box::pin(coro_for_mid_adrop(&FIRST_S, &SECOND_S, &SECOND_A));
++        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
++        {
++            let mut dtor = pin!(unsafe { async_drop_in_place(fut.as_mut().get_unchecked_mut()) });
++            assert_eq!(dtor.as_mut().poll(&mut cx), Poll::Pending);
++        }
++        drop(fut);
++        assert_eq!(FIRST_S.load(Ordering::Relaxed), 1, "mid-adrop: SyncGuard not dropped once");
++        assert_eq!(SECOND_A.load(Ordering::Relaxed), 0, "mid-adrop: AsyncDrop should not finish");
++        assert!(
++            SECOND_S.load(Ordering::Relaxed) <= 1,
++            "mid-adrop: AsyncLeaf sync Drop ran multiple times"
++        );
++    }
++
++    // 5b. Mid-async-drop cancellation when the suspended local is a MixedAdt (AsyncDropGlue).
++    {
++        static FIRST_S: AtomicUsize = AtomicUsize::new(0);
++        static SECOND_S: AtomicUsize = AtomicUsize::new(0);
++        static SECOND_A: AtomicUsize = AtomicUsize::new(0);
++
++        let mut fut = Box::pin(coro_with_mixed_adt(&FIRST_S, &SECOND_S, &SECOND_A));
++        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
++        {
++            let mut dtor = pin!(unsafe { async_drop_in_place(fut.as_mut().get_unchecked_mut()) });
++            assert_eq!(dtor.as_mut().poll(&mut cx), Poll::Pending);
++        }
++        drop(fut);
++        assert_eq!(
++            FIRST_S.load(Ordering::Relaxed),
++            1,
++            "mid-adrop MixedAdt: SyncGuard not dropped once"
++        );
++        assert_eq!(
++            SECOND_A.load(Ordering::Relaxed),
++            0,
++            "mid-adrop MixedAdt: AsyncDrop should not finish"
++        );
++        assert!(
++            SECOND_S.load(Ordering::Relaxed) <= 1,
++            "mid-adrop MixedAdt: AsyncLeaf sync Drop ran multiple times"
++        );
++    }
++
++    // 5c. Mid-async-drop cancellation of nested async coroutine (proxy chain peeling).
++    {
++        static OUTER_S: AtomicUsize = AtomicUsize::new(0);
++        static INNER_S: AtomicUsize = AtomicUsize::new(0);
++        static INNER_A: AtomicUsize = AtomicUsize::new(0);
++
++        let mut fut = Box::pin(coro_nested_adrop(&OUTER_S, &INNER_S, &INNER_A));
++        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
++        {
++            let mut dtor = pin!(unsafe { async_drop_in_place(fut.as_mut().get_unchecked_mut()) });
++            assert_eq!(dtor.as_mut().poll(&mut cx), Poll::Pending);
++        }
++        drop(fut);
++        assert_eq!(
++            OUTER_S.load(Ordering::Relaxed),
++            1,
++            "mid-adrop nested: outer SyncGuard not dropped once"
++        );
++        assert_eq!(
++            INNER_A.load(Ordering::Relaxed),
++            0,
++            "mid-adrop nested: inner AsyncDrop should not finish"
++        );
++    }
++
++    // 6. Async closure (AsyncFnOnce by-move coroutine) holding SyncGuard + AsyncLeaf.
++    {
++        static SYNC_G: AtomicUsize = AtomicUsize::new(0);
++        static LEAF_S: AtomicUsize = AtomicUsize::new(0);
++        static LEAF_A: AtomicUsize = AtomicUsize::new(0);
++
++        let sync = SyncGuard(&SYNC_G);
++        let leaf = AsyncLeaf { sync_drops: &LEAF_S, async_drops: &LEAF_A };
++        let closure = async move || {
++            let _sync = sync;
++            let _leaf = leaf;
++            YieldOnce(false).await;
++        };
++        let mut fut = Box::pin(closure());
++        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
++        drop(fut);
++        check_counts("async closure suspended", &SYNC_G, &LEAF_S, &LEAF_A, 1, 1, 0);
++    }
++}

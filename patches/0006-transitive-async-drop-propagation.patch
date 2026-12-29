@@ -1,0 +1,357 @@
+diff --git a/compiler/rustc_hir_analysis/src/check/mod.rs b/compiler/rustc_hir_analysis/src/check/mod.rs
+--- a/compiler/rustc_hir_analysis/src/check/mod.rs
++++ b/compiler/rustc_hir_analysis/src/check/mod.rs
+@@ -79,7 +79,7 @@
+ use rustc_attr_ir::lang_items::LangItem;
+ use rustc_data_structures::fx::{FxHashSet, FxIndexMap};
+ use rustc_errors::{ErrorGuaranteed, pluralize, struct_span_code_err};
+-use rustc_hir::def_id::{DefId, LocalDefId};
++use rustc_hir::def_id::{DefId, LOCAL_CRATE, LocalDefId};
+ use rustc_hir::intravisit::Visitor;
+ use rustc_index::bit_set::DenseBitSet;
+ use rustc_infer::infer::{self, TyCtxtInferExt as _};
+@@ -124,7 +124,7 @@
+ 
+ fn adt_destructor(tcx: TyCtxt<'_>, def_id: LocalDefId) -> Option<ty::Destructor> {
+     let dtor = tcx.calculate_dtor(def_id, always_applicable::check_drop_impl);
+-    if dtor.is_none() && tcx.features().async_drop() {
++    if dtor.is_none() && tcx.async_drop_enabled_in(LOCAL_CRATE) {
+         if let Some(async_dtor) = adt_async_destructor(tcx, def_id) {
+             // When type has AsyncDrop impl, but doesn't have Drop impl, generate error
+             let span = tcx.def_span(async_dtor.impl_did);
+diff --git a/compiler/rustc_metadata/src/creader.rs b/compiler/rustc_metadata/src/creader.rs
+--- a/compiler/rustc_metadata/src/creader.rs
++++ b/compiler/rustc_metadata/src/creader.rs
+@@ -636,7 +636,8 @@
+ 
+     // Report about async drop types in dependency if async drop feature is disabled
+     pub fn report_incompatible_async_drop_feature(&self, tcx: TyCtxt<'_>, krate: &Crate) {
+-        if tcx.features().async_drop() {
++        // Non-`staged_api` crates automatically enable `async_drop` when a dependency uses it.
++        if !tcx.features().staged_api() || tcx.features().async_drop() {
+             return;
+         }
+         for (_cnum, data) in self.iter_crate_data() {
+diff --git a/compiler/rustc_metadata/src/rmeta/decoder/cstore_impl.rs b/compiler/rustc_metadata/src/rmeta/decoder/cstore_impl.rs
+--- a/compiler/rustc_metadata/src/rmeta/decoder/cstore_impl.rs
++++ b/compiler/rustc_metadata/src/rmeta/decoder/cstore_impl.rs
+@@ -3,7 +3,7 @@
+ use std::sync::Arc;
+ 
+ use rustc_attr_ir::Deprecation;
+-use rustc_crate_store::{CrateStore, ExternCrate};
++use rustc_crate_store::{CrateDepKind, CrateStore, ExternCrate};
+ use rustc_data_structures::fx::FxHashMap;
+ use rustc_hir::def::{CtorKind, DefKind};
+ use rustc_hir::def_id::{CrateNum, DefId, DefIdMap, LOCAL_CRATE};
+@@ -360,6 +360,7 @@
+     is_no_builtins => { cdata.root.no_builtins }
+     symbol_mangling_version => { cdata.root.symbol_mangling_version }
+     specialization_enabled_in => { cdata.root.specialization_enabled_in }
++    async_drop_enabled_in => { cdata.root.async_drop_enabled_in || cdata.has_async_drops() }
+     reachable_non_generics => {
+         let reachable_non_generics = tcx
+             .exported_non_generic_symbols(cdata.cnum)
+@@ -442,6 +443,18 @@
+         allocator_kind: |tcx, ()| CStore::from_tcx(tcx).allocator_kind(),
+         alloc_error_handler_kind: |tcx, ()| CStore::from_tcx(tcx).alloc_error_handler_kind(),
+         is_private_dep: |_tcx, LocalCrate| false,
++        async_drop_enabled_in: |tcx, LocalCrate| {
++            if tcx.features().staged_api() {
++                return false;
++            }
++            if tcx.features().async_drop() {
++                return true;
++            }
++            tcx.crates(()).iter().any(|&cnum| {
++                tcx.crate_dep_kind(cnum) != CrateDepKind::MacrosOnly
++                    && tcx.async_drop_enabled_in(cnum)
++            })
++        },
+         native_library: |tcx, id| {
+             tcx.native_libraries(id.krate)
+                 .iter()
+diff --git a/compiler/rustc_metadata/src/rmeta/encoder.rs b/compiler/rustc_metadata/src/rmeta/encoder.rs
+--- a/compiler/rustc_metadata/src/rmeta/encoder.rs
++++ b/compiler/rustc_metadata/src/rmeta/encoder.rs
+@@ -830,6 +830,8 @@
+                 expn_hashes,
+                 def_path_hash_map,
+                 specialization_enabled_in: tcx.specialization_enabled_in(LOCAL_CRATE),
++                async_drop_enabled_in: !self.is_proc_macro
++                    && tcx.async_drop_enabled_in(LOCAL_CRATE),
+             })
+         });
+ 
+diff --git a/compiler/rustc_metadata/src/rmeta/mod.rs b/compiler/rustc_metadata/src/rmeta/mod.rs
+--- a/compiler/rustc_metadata/src/rmeta/mod.rs
++++ b/compiler/rustc_metadata/src/rmeta/mod.rs
+@@ -332,6 +332,7 @@
+     symbol_mangling_version: SymbolManglingVersion,
+ 
+     specialization_enabled_in: bool,
++    async_drop_enabled_in: bool,
+ }
+ 
+ /// A separate struct for extra metadata that must be encoded *after*
+diff --git a/compiler/rustc_middle/src/middle/stability.rs b/compiler/rustc_middle/src/middle/stability.rs
+--- a/compiler/rustc_middle/src/middle/stability.rs
++++ b/compiler/rustc_middle/src/middle/stability.rs
+@@ -9,7 +9,7 @@
+ };
+ use rustc_errors::{Diag, Diagnostic, LintBuffer, msg};
+ use rustc_feature::GateIssue;
+-use rustc_hir::def_id::{DefId, LocalDefId};
++use rustc_hir::def_id::{DefId, LOCAL_CRATE, LocalDefId};
+ use rustc_hir::{self as hir, HirId};
+ use rustc_lint_defs::builtin::{DEPRECATED, DEPRECATED_IN_FUTURE};
+ use rustc_lint_defs::{DeprecatedSinceKind, Lint};
+@@ -270,6 +270,11 @@
+ }
+ 
+ impl<'tcx> TyCtxt<'tcx> {
++    fn is_stability_feature_enabled(self, feature: Symbol) -> bool {
++        self.features().enabled(feature)
++            || (feature == sym::async_drop && self.async_drop_enabled_in(LOCAL_CRATE))
++    }
++
+     /// Evaluates the stability of an item.
+     ///
+     /// Returns `EvalResult::Allow` if the item is stable, or unstable but the corresponding
+@@ -357,7 +362,7 @@
+                     debug!("stability: skipping span={:?} since it is internal", span);
+                     return EvalResult::Allow;
+                 }
+-                if self.features().enabled(feature) {
++                if self.is_stability_feature_enabled(feature) {
+                     return EvalResult::Allow;
+                 }
+ 
+@@ -432,7 +437,7 @@
+                     debug!("body stability: skipping span={:?} since it is internal", span);
+                     return EvalResult::Allow;
+                 }
+-                if self.features().enabled(feature) {
++                if self.is_stability_feature_enabled(feature) {
+                     return EvalResult::Allow;
+                 }
+ 
+@@ -563,7 +568,7 @@
+                     debug!("body stability: skipping span={:?} since it is internal", span);
+                     return;
+                 }
+-                if self.features().enabled(feature) {
++                if self.is_stability_feature_enabled(feature) {
+                     return;
+                 }
+ 
+diff --git a/compiler/rustc_middle/src/queries.rs b/compiler/rustc_middle/src/queries.rs
+--- a/compiler/rustc_middle/src/queries.rs
++++ b/compiler/rustc_middle/src/queries.rs
+@@ -1923,6 +1923,11 @@
+         separate_provide_extern
+     }
+ 
++    query async_drop_enabled_in(cnum: CrateNum) -> bool {
++        desc { "checking whether the crate enabled `async_drop`" }
++        separate_provide_extern
++    }
++
+     query specializes(_: (DefId, DefId)) -> bool {
+         desc { "computing whether impls specialize one another" }
+     }
+diff --git a/compiler/rustc_mir_transform/src/elaborate_drop.rs b/compiler/rustc_mir_transform/src/elaborate_drop.rs
+--- a/compiler/rustc_mir_transform/src/elaborate_drop.rs
++++ b/compiler/rustc_mir_transform/src/elaborate_drop.rs
+@@ -4,6 +4,7 @@
+ use rustc_abi::{FIRST_VARIANT, FieldIdx, VariantIdx};
+ use rustc_attr_ir::lang_items::LangItem;
+ use rustc_data_structures::thin_vec::{ThinVec, thin_vec};
++use rustc_hir::def_id::LOCAL_CRATE;
+ use rustc_hir::{CoroutineDesugaring, CoroutineKind};
+ use rustc_index::Idx;
+ use rustc_middle::mir::*;
+@@ -677,7 +678,7 @@
+             return false;
+         }
+ 
+-        let is_async_drop_feature_enabled = if self.tcx().features().async_drop() {
++        let is_async_drop_feature_enabled = if self.tcx().async_drop_enabled_in(LOCAL_CRATE) {
+             true
+         } else {
+             // Check if the type needing async drop comes from a dependency crate.
+diff --git a/tests/ui/async-await/async-drop/async-drop-run-without-feature/async-drop-run-without-feature.rs b/tests/ui/async-await/async-drop/async-drop-run-without-feature/async-drop-run-without-feature.rs
+--- a/tests/ui/async-await/async-drop/async-drop-run-without-feature/async-drop-run-without-feature.rs
++++ b/tests/ui/async-await/async-drop/async-drop-run-without-feature/async-drop-run-without-feature.rs
+@@ -3,7 +3,7 @@
+ //@ compile-flags: -Z mir-opt-level=0
+ //@ aux-crate: async_drop_crate_dep=async-drop-crate-dep.rs
+ 
+-use std::{ //~ WARN found async drop types in dependency
++use std::{
+     pin::pin,
+     task::{Context, Waker},
+ };
+diff --git a/tests/ui/async-await/async-drop/async-drop-run-without-feature/async-drop-run-without-feature.stderr b/tests/ui/async-await/async-drop/async-drop-run-without-feature/async-drop-run-without-feature.stderr
+deleted file mode 100644
+--- a/tests/ui/async-await/async-drop/async-drop-run-without-feature/async-drop-run-without-feature.stderr
++++ /dev/null
+@@ -1,10 +0,0 @@
+-warning: found async drop types in dependency `async_drop_crate_dep`, but `async_drop` feature is disabled for `async_drop_run_without_feature`
+-  --> $DIR/async-drop-run-without-feature.rs:6:1
+-   |
+-LL | use std::{
+-   | ^
+-   |
+-   = help: if async drop type will be dropped in a crate without `feature(async_drop)`, sync `Drop` will be used
+-
+-warning: 1 warning emitted
+-
+diff --git a/tests/ui/async-await/async-drop/async-drop-transitive-propagation.rs b/tests/ui/async-await/async-drop/async-drop-transitive-propagation.rs
+new file mode 100644
+--- /dev/null
++++ b/tests/ui/async-await/async-drop/async-drop-transitive-propagation.rs
+@@ -0,0 +1,34 @@
++//@ run-pass
++//@ edition:2021
++//@ aux-build:async-drop-mid-dep.rs
++
++extern crate async_drop_mid_dep;
++
++use std::future::{Future, async_drop_in_place};
++use std::mem::MaybeUninit;
++use std::pin::pin;
++use std::task::{Context, Poll, Waker};
++
++fn block_on<T>(fut: impl Future<Output = T>) -> T {
++    let mut fut = pin!(fut);
++    let ctx = &mut Context::from_waker(Waker::noop());
++
++    loop {
++        match fut.as_mut().poll(ctx) {
++            Poll::Pending => {}
++            Poll::Ready(t) => break t,
++        }
++    }
++}
++
++fn main() {
++    block_on(async_drop_mid_dep::run_mid());
++    assert_eq!(async_drop_mid_dep::counts(), ((1, 0), (1, 0)));
++
++    block_on(async {
++        let mut mid = MaybeUninit::new(async_drop_mid_dep::MidDrop);
++        // SAFETY: `mid` is initialized and never dropped again.
++        unsafe { async_drop_in_place(mid.assume_init_mut()) }.await;
++    });
++    assert_eq!(async_drop_mid_dep::counts(), ((1, 0), (2, 0)));
++}
+diff --git a/tests/ui/async-await/async-drop/auxiliary/async-drop-leaf-dep.rs b/tests/ui/async-await/async-drop/auxiliary/async-drop-leaf-dep.rs
+new file mode 100644
+--- /dev/null
++++ b/tests/ui/async-await/async-drop/auxiliary/async-drop-leaf-dep.rs
+@@ -0,0 +1,24 @@
++//@ edition:2021
++
++#![feature(async_drop)]
++#![allow(incomplete_features)]
++
++use std::pin::Pin;
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++pub static LEAF_ASYNC_DROPS: AtomicUsize = AtomicUsize::new(0);
++pub static LEAF_SYNC_DROPS: AtomicUsize = AtomicUsize::new(0);
++
++pub struct LeafDrop;
++
++impl Drop for LeafDrop {
++    fn drop(&mut self) {
++        LEAF_SYNC_DROPS.fetch_add(1, Ordering::SeqCst);
++    }
++}
++
++impl std::future::AsyncDrop for LeafDrop {
++    async fn drop(self: Pin<&mut Self>) {
++        LEAF_ASYNC_DROPS.fetch_add(1, Ordering::SeqCst);
++    }
++}
+diff --git a/tests/ui/async-await/async-drop/auxiliary/async-drop-mid-dep.rs b/tests/ui/async-await/async-drop/auxiliary/async-drop-mid-dep.rs
+new file mode 100644
+--- /dev/null
++++ b/tests/ui/async-await/async-drop/auxiliary/async-drop-mid-dep.rs
+@@ -0,0 +1,43 @@
++//@ edition:2021
++//@ aux-build:async-drop-leaf-dep.rs
++
++extern crate async_drop_leaf_dep;
++
++use std::future::AsyncDrop;
++use std::pin::Pin;
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++pub static MID_ASYNC_DROPS: AtomicUsize = AtomicUsize::new(0);
++pub static MID_SYNC_DROPS: AtomicUsize = AtomicUsize::new(0);
++
++pub struct MidDrop;
++
++impl Drop for MidDrop {
++    fn drop(&mut self) {
++        MID_SYNC_DROPS.fetch_add(1, Ordering::SeqCst);
++    }
++}
++
++impl AsyncDrop for MidDrop {
++    async fn drop(self: Pin<&mut Self>) {
++        MID_ASYNC_DROPS.fetch_add(1, Ordering::SeqCst);
++    }
++}
++
++pub async fn run_mid() {
++    let _leaf = async_drop_leaf_dep::LeafDrop;
++    let _mid = MidDrop;
++}
++
++pub fn counts() -> ((usize, usize), (usize, usize)) {
++    (
++        (
++            async_drop_leaf_dep::LEAF_ASYNC_DROPS.load(Ordering::SeqCst),
++            async_drop_leaf_dep::LEAF_SYNC_DROPS.load(Ordering::SeqCst),
++        ),
++        (
++            MID_ASYNC_DROPS.load(Ordering::SeqCst),
++            MID_SYNC_DROPS.load(Ordering::SeqCst),
++        ),
++    )
++}
+diff --git a/tests/ui/async-await/async-drop/dependency-dropped.rs b/tests/ui/async-await/async-drop/dependency-dropped.rs
+--- a/tests/ui/async-await/async-drop/dependency-dropped.rs
++++ b/tests/ui/async-await/async-drop/dependency-dropped.rs
+@@ -5,7 +5,6 @@
+ //@ edition:2021
+ 
+ #![cfg_attr(with_feature, feature(async_drop))]
+-//[without_feature]~^ WARN found async drop types in dependency `async_drop_dep`, but `async_drop` feature is disabled for `dependency_dropped`
+ 
+ #![allow(incomplete_features)]
+ 
+diff --git a/tests/ui/async-await/async-drop/dependency-dropped.without_feature.run.stdout b/tests/ui/async-await/async-drop/dependency-dropped.without_feature.run.stdout
+--- a/tests/ui/async-await/async-drop/dependency-dropped.without_feature.run.stdout
++++ b/tests/ui/async-await/async-drop/dependency-dropped.without_feature.run.stdout
+@@ -1 +1 @@
+-Sync drop
++Async drop
+diff --git a/tests/ui/async-await/async-drop/dependency-dropped.without_feature.stderr b/tests/ui/async-await/async-drop/dependency-dropped.without_feature.stderr
+deleted file mode 100644
+--- a/tests/ui/async-await/async-drop/dependency-dropped.without_feature.stderr
++++ /dev/null
+@@ -1,10 +0,0 @@
+-warning: found async drop types in dependency `async_drop_dep`, but `async_drop` feature is disabled for `dependency_dropped`
+-  --> $DIR/dependency-dropped.rs:7:1
+-   |
+-LL | #![cfg_attr(with_feature, feature(async_drop))]
+-   | ^
+-   |
+-   = help: if async drop type will be dropped in a crate without `feature(async_drop)`, sync `Drop` will be used
+-
+-warning: 1 warning emitted
+-
