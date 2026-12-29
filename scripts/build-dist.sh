@@ -175,6 +175,25 @@ for triple in all_triples:
         kv["ranlib"] = os.path.join(bindir, "llvm-ranlib")
         kv["linker"] = os.path.join(bindir, "aarch64-linux-android21-clang")
 
+    elif triple == "x86_64-unknown-linux-gnu" and triple == host:
+        wrapper_dir = os.path.join(work_dir, "gnu-wrappers")
+        os.makedirs(wrapper_dir, exist_ok=True)
+        cc_wrapper = os.path.join(wrapper_dir, "x86_64-linux-gnu-clang")
+        cxx_wrapper = os.path.join(wrapper_dir, "x86_64-linux-gnu-clang++")
+        with open(cc_wrapper, "w", encoding="utf-8") as f:
+            f.write('#!/bin/sh\nexec clang -fuse-ld=lld -Qunused-arguments "$@"\n')
+        with open(cxx_wrapper, "w", encoding="utf-8") as f:
+            f.write(
+                '#!/bin/sh\nexec clang++ -fuse-ld=lld -Qunused-arguments -Wno-unknown-warning-option "$@"\n'
+            )
+        os.chmod(cc_wrapper, 0o755)
+        os.chmod(cxx_wrapper, 0o755)
+        kv["cc"] = cc_wrapper
+        kv["cxx"] = cxx_wrapper
+        kv["ar"] = shutil.which("llvm-ar") or "llvm-ar"
+        kv["ranlib"] = shutil.which("llvm-ranlib") or "llvm-ranlib"
+        kv["linker"] = cc_wrapper
+
     elif triple in ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"):
         apply_cargo_portable(triple, kv)
 
@@ -229,6 +248,14 @@ rm -rf "$STAGE_DIR/lib/rustlib/components" \
        "$STAGE_DIR/lib/rustlib/rust-installer-version" \
        "$STAGE_DIR/lib/rustlib/uninstall.sh" \
        "$STAGE_DIR/lib/rustlib/install.log"
+
+# Verify essential host binaries are present before bundling.
+for bin_name in rustc rustdoc cargo clippy-driver rustfmt; do
+  if [[ ! -x "$STAGE_DIR/bin/$bin_name" ]]; then
+    echo "error: missing expected binary $STAGE_DIR/bin/$bin_name" >&2
+    exit 1
+  fi
+done
 
 ARCHIVE_NAME="rustc-${RELEASE_TAG}-${HOST}.tar.xz"
 tar -C "$STAGE_DIR" -cJf "$OUT_DIR/$ARCHIVE_NAME" .

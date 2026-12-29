@@ -10,6 +10,10 @@ on:
         description: 'Release tag override (defaults to tag or nightly-<date>-dev)'
         required: false
         type: string
+      hosts:
+        description: 'Comma-separated host list override'
+        required: false
+        type: string
       targets:
         description: 'Comma-separated target list override'
         required: false
@@ -19,10 +23,12 @@ permissions:
   contents: write
 
 jobs:
-  build:
-    runs-on: kibotos
-    timeout-minutes: 180
-
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      hosts: ${{ steps.meta.outputs.hosts }}
+      targets: ${{ steps.meta.outputs.targets }}
     steps:
       - uses: actions/checkout@v4
 
@@ -37,17 +43,34 @@ jobs:
           else
             TAG="nightly-${NIGHTLY_DATE}-dev"
           fi
+          DEFAULT_HOSTS="x86_64-unknown-linux-musl,x86_64-unknown-linux-gnu"
+          HOSTS_CSV="${{ inputs.hosts }}"
+          HOSTS_CSV="${HOSTS_CSV:-$DEFAULT_HOSTS}"
+          HOSTS_JSON=$(python3 -c 'import json, sys; print(json.dumps([h.strip() for h in sys.argv[1].split(",") if h.strip()]))' "$HOSTS_CSV")
           DEFAULT_TARGETS="x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-unknown-linux-gnu,x86_64-unknown-none,aarch64-unknown-none,aarch64-apple-darwin,x86_64-pc-windows-msvc,aarch64-linux-android"
           TARGETS="${{ inputs.targets }}"
           TARGETS="${TARGETS:-$DEFAULT_TARGETS}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "hosts=${HOSTS_JSON}" >> "$GITHUB_OUTPUT"
           echo "targets=${TARGETS}" >> "$GITHUB_OUTPUT"
 
-      - name: Build & bundle toolchain
+  build:
+    needs: prepare
+    runs-on: kibotos
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        host: ${{ fromJson(needs.prepare.outputs.hosts) }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build & bundle toolchain (${{ matrix.host }})
         env:
-          HOST: x86_64-unknown-linux-musl
-          TARGETS: ${{ steps.meta.outputs.targets }}
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          HOST: ${{ matrix.host }}
+          TARGETS: ${{ needs.prepare.outputs.targets }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           ANDROID_NDK_HOME: /opt/android-ndk
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
@@ -56,16 +79,31 @@ jobs:
       - name: Upload bundle artifact
         uses: actions/upload-artifact@v4
         with:
-          name: toolchain-x86_64-unknown-linux-musl
+          name: toolchain-${{ matrix.host }}
           path: dist/rustc-*
           retention-days: 7
 
+  release:
+    needs: [prepare, build]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all toolchain bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: toolchain-*
+          merge-multiple: true
+          path: dist
+
       - name: Publish GitHub Release
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          ls -lh dist/
           gh release create "${GITHUB_REF_NAME}" dist/rustc-* \
+            -R "${GITHUB_REPOSITORY}" \
             --title "${GITHUB_REF_NAME}" \
             --generate-notes || \
-          gh release upload "${GITHUB_REF_NAME}" dist/rustc-* --clobber
+          gh release upload "${GITHUB_REF_NAME}" dist/rustc-* \
+            -R "${GITHUB_REPOSITORY}" \
+            --clobber
