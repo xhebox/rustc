@@ -46,12 +46,7 @@ COPY --from=musl-sysroot /usr/lib /opt/musl-sysroot/usr/lib
 COPY --from=musl-sysroot /usr/include /opt/musl-sysroot/usr/include
 
 RUN ln -sf /opt/musl-sysroot/lib/ld-musl-x86_64.so.1 /lib/ld-musl-x86_64.so.1 \
-    && printf '%s\n' /opt/musl-sysroot/usr/lib /opt/musl-sysroot/lib > /etc/ld-musl-x86_64.path \
-    && printf '#!/bin/sh\nexec clang --target=x86_64-alpine-linux-musl --sysroot=/opt/musl-sysroot --gcc-toolchain=/opt/musl-sysroot/usr --rtlib=libgcc --unwindlib=libgcc -fuse-ld=lld -Qunused-arguments "$@"\n' \
-        > /usr/local/bin/x86_64-linux-musl-clang \
-    && printf '#!/bin/sh\nexec clang++ --target=x86_64-alpine-linux-musl --sysroot=/opt/musl-sysroot --gcc-toolchain=/opt/musl-sysroot/usr --rtlib=libgcc --unwindlib=libgcc -stdlib=libstdc++ -fuse-ld=lld -Qunused-arguments -Wno-unknown-warning-option "$@"\n' \
-        > /usr/local/bin/x86_64-linux-musl-clang++ \
-    && chmod +x /usr/local/bin/x86_64-linux-musl-clang /usr/local/bin/x86_64-linux-musl-clang++
+    && printf '%s\n' /opt/musl-sysroot/usr/lib /opt/musl-sysroot/lib > /etc/ld-musl-x86_64.path
 
 # Android NDK (r28+ for both rustc bootstrap and cargo-portable).
 RUN curl -fsSL -o /tmp/ndk.zip "https://dl.google.com/android/repository/android-ndk-${ANDROID_NDK_VERSION}-linux.zip" \
