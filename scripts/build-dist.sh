@@ -249,6 +249,22 @@ rm -rf "$STAGE_DIR/lib/rustlib/components" \
        "$STAGE_DIR/lib/rustlib/uninstall.sh" \
        "$STAGE_DIR/lib/rustlib/install.log"
 
+# Upstream musl rust-lld is built without zlib, while Alpine's musl-dev objects
+# ship zlib-compressed .debug_* sections. Decompress self-contained Linux ELF
+# objects/archives before bundling so rust-lld can link them out of the box.
+OBJCOPY=$(command -v llvm-objcopy || command -v objcopy)
+READELF=$(command -v llvm-readelf || command -v readelf)
+shopt -s nullglob
+for sc_obj in "$STAGE_DIR"/lib/rustlib/*-linux-*/lib/self-contained/*.o \
+              "$STAGE_DIR"/lib/rustlib/*-linux-*/lib/self-contained/*.a; do
+  "$OBJCOPY" --decompress-debug-sections "$sc_obj"
+  if "$READELF" -t "$sc_obj" 2>/dev/null | grep -q "COMPRESSED"; then
+    echo "error: compressed ELF section remains in $sc_obj" >&2
+    exit 1
+  fi
+done
+shopt -u nullglob
+
 # Verify essential host binaries are present before bundling.
 for bin_name in rustc rustdoc cargo clippy-driver rustfmt; do
   if [[ ! -x "$STAGE_DIR/bin/$bin_name" ]]; then

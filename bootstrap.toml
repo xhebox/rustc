@@ -6,6 +6,7 @@ download-ci-llvm = true
 static-libstdcpp = true
 
 [build]
+allocator = "jemalloc"
 docs = false
 compiler-docs = false
 extended = true
@@ -27,4 +28,3 @@ debuginfo-level-std = 0
 codegen-units-std = 1
 lld = true
 llvm-tools = true
-jemalloc = false
