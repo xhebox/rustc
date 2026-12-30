@@ -158,7 +158,7 @@ diff --git a/compiler/rustc_lint/src/async_drop.rs b/compiler/rustc_lint/src/asy
 new file mode 100644
 --- /dev/null
 +++ b/compiler/rustc_lint/src/async_drop.rs
-@@ -0,0 +1,904 @@
+@@ -0,0 +1,926 @@
 +use rustc_attr_ir::find_attr;
 +use rustc_attr_ir::lang_items::LangItem;
 +use rustc_data_structures::fx::FxHashSet;
@@ -608,14 +608,15 @@ new file mode 100644
 +        match ty.kind() {
 +            ty::Ref(..) | ty::RawPtr(..) | ty::Dynamic(..) | ty::Param(_) => continue,
 +            ty::Adt(adt_def, args) => {
-+                if adt_def.is_manually_drop() || adt_def.is_union() || adt_def.is_phantom_data() {
++                if adt_def.is_manually_drop()
++                    || adt_def.is_union()
++                    || adt_def.is_phantom_data()
++                    || adt_def.async_destructor(tcx).is_some()
++                    || tcx.async_drop_enabled_in(adt_def.did().krate)
++                {
 +                    continue;
 +                }
-+                if !adt_def.is_box()
-+                    && !tcx.async_drop_enabled_in(adt_def.did().krate)
-+                    && adt_def.destructor(tcx).is_some()
-+                    && adt_def.async_destructor(tcx).is_none()
-+                {
++                if !adt_def.is_box() && adt_def.destructor(tcx).is_some() {
 +                    let contains_async_drop = args
 +                        .types()
 +                        .any(|sub| ty_definitely_needs_async_drop(tcx, typing_env, sub))
@@ -648,19 +649,28 @@ new file mode 100644
 +            ty::Array(elem, _) | ty::Slice(elem) => {
 +                worklist.push(elem);
 +            }
-+            ty::Closure(_, args) => {
++            ty::Closure(def_id, args) => {
++                if tcx.async_drop_enabled_in(def_id.krate) {
++                    continue;
++                }
 +                worklist.extend(args.as_closure().upvar_tys());
 +            }
-+            ty::CoroutineClosure(_, args) => {
++            ty::CoroutineClosure(def_id, args) => {
++                if tcx.async_drop_enabled_in(def_id.krate) {
++                    continue;
++                }
 +                worklist.extend(args.as_coroutine_closure().upvar_tys());
 +            }
 +            ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, args, .. }) => {
-+                if is_bodyless_trait_opaque(tcx, def_id) {
++                if tcx.async_drop_enabled_in(def_id.krate) || is_bodyless_trait_opaque(tcx, def_id) {
 +                    continue;
 +                }
 +                worklist.push(tcx.type_of(def_id).instantiate(tcx, args).skip_norm_wip());
 +            }
 +            ty::Coroutine(def_id, args) => {
++                if tcx.async_drop_enabled_in(def_id.krate) {
++                    continue;
++                }
 +                push_coroutine_inner_tys(tcx, def_id, args, &mut worklist);
 +            }
 +            ty::Pat(base, _) => {
@@ -797,6 +807,18 @@ new file mode 100644
 +    }
 +
 +    let ret_ty = typeck.expr_ty(expr);
++    let single_arg_ty = match (receiver_opt, args) {
++        (Some(receiver), []) => Some(typeck.expr_ty_adjusted(receiver)),
++        (None, [arg]) => Some(typeck.expr_ty_adjusted(arg)),
++        _ => None,
++    };
++    if tcx.is_lang_item(fn_did, LangItem::IntoFutureIntoFuture)
++        && let Some(input_ty) = single_arg_ty
++        && normalize_ty(tcx, typing_env, input_ty) == normalize_ty(tcx, typing_env, ret_ty)
++    {
++        return;
++    }
++
 +    if ty_wrapped_in_external_sync_dtor(tcx, typing_env, ret_ty).is_some()
 +        || ty_carries_async_drop_arg(tcx, typing_env, ret_ty).is_none()
 +    {
@@ -1135,7 +1157,7 @@ diff --git a/tests/ui/async-await/async-drop/lint-async-drop-passed-to-sync-api.
 new file mode 100644
 --- /dev/null
 +++ b/tests/ui/async-await/async-drop/lint-async-drop-passed-to-sync-api.rs
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,212 @@
 +//@ aux-build:sync-api-dep.rs
 +//@ edition: 2024
 +#![feature(async_drop)]
@@ -1261,11 +1283,98 @@ new file mode 100644
 +pub async fn test_allowed() {
 +    swallow(async_with_drop());
 +}
++
++// Custom `AsyncDrop` container backed by a sync `HashMap`: its `AsyncDrop` impl
++// owns async cleanup of the private field, so callers must not be penalized.
++pub struct AsyncSet {
++    tasks: HashMap<u64, AsyncLeaf>,
++}
++
++impl AsyncSet {
++    pub fn new() -> Self {
++        Self { tasks: HashMap::new() }
++    }
++}
++
++impl Drop for AsyncSet {
++    fn drop(&mut self) {
++        self.tasks.clear();
++    }
++}
++
++impl AsyncDrop for AsyncSet {
++    async fn drop(self: Pin<&mut Self>) {
++        self.get_mut().tasks.clear();
++    }
++}
++
++async fn use_async_set() {
++    let _set = AsyncSet::new();
++    pure_sync_async().await;
++}
++
++// Should pass: `.await` on an async fn holding `AsyncSet` must not report
++// `IntoFuture::into_future` because `AsyncSet` implements `AsyncDrop`.
++pub async fn test_await_async_set() {
++    use_async_set().await;
++}
++
++// Should pass: `Result::unwrap` / `Option::Some` / `Box::new` on `AsyncSet`.
++pub async fn test_unwrap_async_set() -> AsyncSet {
++    let _opt = Option::Some(AsyncSet::new());
++    let _boxed = Box::new(AsyncSet::new());
++    Result::<AsyncSet, ()>::Ok(AsyncSet::new()).unwrap()
++}
++
++// Should still fail: passing `AsyncSet` itself into an external sync container or sink.
++pub async fn test_async_set_passed_to_sync_api(v: &mut Vec<AsyncSet>) {
++    v.push(AsyncSet::new()); //~ ERROR passing value of type
++    let _ = wrap_sync(AsyncSet::new()); //~ ERROR passing value of type
++    swallow(use_async_set()); //~ ERROR passing value of type
++}
++
++// Should pass: identity `IntoFuture::into_future` (`.await` desugaring) must not
++// re-report an internal `#[allow]`ed `Vec<AsyncLeaf>` at every caller's `.await`.
++async fn internally_allowed_vec() {
++    let mut v = Vec::new();
++    #[allow(async_drop_passed_to_sync_api)]
++    v.push(AsyncLeaf);
++    pure_sync_async().await;
++    v.clear();
++}
++
++pub async fn test_await_internally_allowed_vec() {
++    internally_allowed_vec().await;
++}
++
++// Local struct already holding a sync container (`Vec<AsyncLeaf>`):
++// transparent wrappers (`Some`, `Ok`, `Box::new`, `Box::pin`, `Option::map`, `Result::map`)
++// must not cascade false errors; only wrapping into a NEW external sync container must error.
++pub struct LocalWithVec {
++    items: Vec<AsyncLeaf>,
++}
++
++pub async fn test_no_cascade_on_local_struct(x: LocalWithVec, y: LocalWithVec) -> Option<LocalWithVec> {
++    let _boxed = Box::new(x);
++    let _ok = Result::<LocalWithVec, ()>::Ok(y).map(|v| v);
++    let _pin = Box::pin(async move {
++        let _ = _boxed;
++        let _ = _ok;
++    });
++    _pin.await;
++    Some(LocalWithVec { items: Vec::new() }).map(|v| v)
++}
++
++pub async fn test_local_struct_in_new_sync_container(x: LocalWithVec, v: &mut Vec<LocalWithVec>) {
++    let _ = Arc::new(x); //~ ERROR passing value of type
++    v.push(LocalWithVec { items: Vec::new() }); //~ ERROR passing value of type
++    let _ = wrap_sync(LocalWithVec { items: Vec::new() }); //~ ERROR passing value of type
++}
 diff --git a/tests/ui/async-await/async-drop/lint-async-drop-passed-to-sync-api.stderr b/tests/ui/async-await/async-drop/lint-async-drop-passed-to-sync-api.stderr
 new file mode 100644
 --- /dev/null
 +++ b/tests/ui/async-await/async-drop/lint-async-drop-passed-to-sync-api.stderr
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,118 @@
 +error: passing value of type `impl Future<Output = ()>` requiring `AsyncDrop` to synchronous API `swallow` may bypass its `AsyncDrop` implementation
 +  --> $DIR/lint-async-drop-passed-to-sync-api.rs:36:5
 +   |
@@ -1334,7 +1443,55 @@ new file mode 100644
 +   |
 +   = help: use an `async_drop`-aware API or preserve the value in a container that supports async destruction
 +
-+error: aborting due to 8 previous errors
++error: passing value of type `AsyncSet` requiring `AsyncDrop` to synchronous API `Vec::<T, A>::push` may bypass its `AsyncDrop` implementation
++  --> $DIR/lint-async-drop-passed-to-sync-api.rs:171:5
++   |
++LL |     v.push(AsyncSet::new());
++   |     ^^^^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: use an `async_drop`-aware API or preserve the value in a container that supports async destruction
++
++error: passing value of type `AsyncSet` requiring `AsyncDrop` to synchronous API `wrap_sync` may bypass its `AsyncDrop` implementation
++  --> $DIR/lint-async-drop-passed-to-sync-api.rs:172:13
++   |
++LL |     let _ = wrap_sync(AsyncSet::new());
++   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: use an `async_drop`-aware API or preserve the value in a container that supports async destruction
++
++error: passing value of type `impl Future<Output = ()>` requiring `AsyncDrop` to synchronous API `swallow` may bypass its `AsyncDrop` implementation
++  --> $DIR/lint-async-drop-passed-to-sync-api.rs:173:5
++   |
++LL |     swallow(use_async_set());
++   |     ^^^^^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: use an `async_drop`-aware API or preserve the value in a container that supports async destruction
++
++error: passing value of type `LocalWithVec` requiring `AsyncDrop` to synchronous API `Arc::<T>::new` may bypass its `AsyncDrop` implementation
++  --> $DIR/lint-async-drop-passed-to-sync-api.rs:209:13
++   |
++LL |     let _ = Arc::new(x);
++   |             ^^^^^^^^^^^
++   |
++   = help: use an `async_drop`-aware API or preserve the value in a container that supports async destruction
++
++error: passing value of type `LocalWithVec` requiring `AsyncDrop` to synchronous API `Vec::<T, A>::push` may bypass its `AsyncDrop` implementation
++  --> $DIR/lint-async-drop-passed-to-sync-api.rs:210:5
++   |
++LL |     v.push(LocalWithVec { items: Vec::new() });
++   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: use an `async_drop`-aware API or preserve the value in a container that supports async destruction
++
++error: passing value of type `LocalWithVec` requiring `AsyncDrop` to synchronous API `wrap_sync` may bypass its `AsyncDrop` implementation
++  --> $DIR/lint-async-drop-passed-to-sync-api.rs:211:13
++   |
++LL |     let _ = wrap_sync(LocalWithVec { items: Vec::new() });
++   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++   |
++   = help: use an `async_drop`-aware API or preserve the value in a container that supports async destruction
++
++error: aborting due to 14 previous errors
 +
 diff --git a/tests/ui/async-await/async-drop/lint-async-drop-unsized-dyn.rs b/tests/ui/async-await/async-drop/lint-async-drop-unsized-dyn.rs
 new file mode 100644
